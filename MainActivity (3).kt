@@ -17,6 +17,7 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
 import android.net.Uri
 import android.os.*
 import android.os.storage.StorageManager
@@ -32,6 +33,19 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class Admin : DeviceAdminReceiver()
+
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(c: Context, i: Intent) {
+        if (i.action != Intent.ACTION_BOOT_COMPLETED) return
+        val prefs = c.getSharedPreferences("cleaner", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("limit_on", false)) {
+            val dpm = c.getSystemService(DevicePolicyManager::class.java)
+            if (dpm.isDeviceOwnerApp(c.packageName)) {
+                c.startForegroundService(Intent(c, Limiter::class.java))
+            }
+        }
+    }
+}
 
 class UninstallReceiver : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
@@ -49,18 +63,108 @@ class UninstallReceiver : BroadcastReceiver() {
     }
 }
 
+object RecycleBin {
+    private const val SEVEN_DAYS = 7 * 86_400_000L
+
+    data class Entry(val id: String, val originalPath: String, val deletedAt: Long, val size: Long)
+
+    private fun binDir(c: Context): File = File(c.getExternalFilesDir(null) ?: c.filesDir, "recycle_bin").apply { mkdirs() }
+    private fun indexFile(c: Context): File = File(binDir(c), "index.tsv")
+
+    @Synchronized
+    fun moveToBin(c: Context, file: File): Boolean {
+        if (!file.exists() || !file.isFile) return false
+        val id = "${System.currentTimeMillis()}_${file.name.replace("\t", "_").replace("\n", "_")}"
+        val dest = File(binDir(c), id)
+        val size = file.length()
+        val moved = runCatching {
+            if (file.renameTo(dest)) true
+            else {
+                file.copyTo(dest, overwrite = true)
+                file.delete()
+            }
+        }.getOrDefault(false)
+        if (moved) {
+            indexFile(c).appendText("$id\t${file.absolutePath}\t${System.currentTimeMillis()}\t$size\n")
+        }
+        return moved
+    }
+
+    @Synchronized
+    fun list(c: Context): List<Entry> {
+        val idx = indexFile(c)
+        if (!idx.exists()) return emptyList()
+        return idx.readLines().mapNotNull { line ->
+            val p = line.split("\t")
+            if (p.size < 4) return@mapNotNull null
+            val f = File(binDir(c), p[0])
+            if (!f.exists()) return@mapNotNull null
+            Entry(p[0], p[1], p[2].toLongOrNull() ?: 0L, p[3].toLongOrNull() ?: f.length())
+        }
+    }
+
+    @Synchronized
+    fun restore(c: Context, entry: Entry): Boolean {
+        val src = File(binDir(c), entry.id)
+        if (!src.exists()) return false
+        val target = File(entry.originalPath)
+        target.parentFile?.mkdirs()
+        val ok = runCatching {
+            if (src.renameTo(target)) true
+            else {
+                src.copyTo(target, overwrite = true)
+                src.delete()
+            }
+        }.getOrDefault(false)
+        if (ok) removeFromIndex(c, entry.id)
+        return ok
+    }
+
+    @Synchronized
+    fun deletePermanently(c: Context, entry: Entry): Boolean {
+        val ok = File(binDir(c), entry.id).delete()
+        removeFromIndex(c, entry.id)
+        return ok
+    }
+
+    @Synchronized
+    fun purgeExpired(c: Context): Int {
+        val now = System.currentTimeMillis()
+        val entries = list(c)
+        var removed = 0
+        val kept = mutableListOf<String>()
+        entries.forEach { e ->
+            if (now - e.deletedAt >= SEVEN_DAYS) {
+                if (File(binDir(c), e.id).delete()) removed++
+            } else {
+                kept.add("${e.id}\t${e.originalPath}\t${e.deletedAt}\t${e.size}")
+            }
+        }
+        indexFile(c).writeText(if (kept.isEmpty()) "" else kept.joinToString("\n") + "\n")
+        return removed
+    }
+
+    private fun removeFromIndex(c: Context, id: String) {
+        val idx = indexFile(c)
+        if (!idx.exists()) return
+        val kept = idx.readLines().filterNot { it.startsWith("$id\t") }
+        idx.writeText(if (kept.isEmpty()) "" else kept.joinToString("\n") + "\n")
+    }
+}
+
 class AutoClean : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
         if (!Environment.isExternalStorageManager()) return false
         thread {
-            val types = setOf("tmp", "temp", "log", "crdownload", "part", "bak")
+            RecycleBin.purgeExpired(this)
+            val safeTypes = setOf("tmp", "temp")
             Environment.getExternalStorageDirectory().walkTopDown()
                 .onEnter { it.name != "Android" && !it.name.startsWith(".") }
                 .filter {
-                    it.isFile && it.extension.lowercase() in types &&
+                    it.isFile && it.extension.lowercase() in safeTypes &&
                         System.currentTimeMillis() - it.lastModified() > 86_400_000L
                 }
-                .forEach { it.delete() }
+                .forEach { RecycleBin.moveToBin(this, it) }
             jobFinished(params, false)
         }
         return true
@@ -77,6 +181,7 @@ class Limiter : Service() {
 
     private val handler = Handler(Looper.getMainLooper())
     private val left = mutableMapOf<String, Long>()
+    private val activeForeground = mutableSetOf<String>()
     private var checked = 0L
 
     private val tick = object : Runnable {
@@ -85,15 +190,23 @@ class Limiter : Service() {
             val events = getSystemService(UsageStatsManager::class.java).queryEvents(checked, now)
             val e = UsageEvents.Event()
             while (events.getNextEvent(e)) {
-                if (e.eventType == UsageEvents.Event.ACTIVITY_RESUMED) left.remove(e.packageName)
-                if (e.eventType == UsageEvents.Event.ACTIVITY_PAUSED) left[e.packageName] = e.timeStamp
+                when (e.eventType) {
+                    UsageEvents.Event.ACTIVITY_RESUMED -> left.remove(e.packageName)
+                    UsageEvents.Event.ACTIVITY_PAUSED -> left[e.packageName] = e.timeStamp
+                    UsageEvents.Event.FOREGROUND_SERVICE_START -> activeForeground.add(e.packageName)
+                    UsageEvents.Event.FOREGROUND_SERVICE_STOP -> activeForeground.remove(e.packageName)
+                }
             }
             checked = now
+            val audioActive = getSystemService(AudioManager::class.java).isMusicActive
             val prefs = getSharedPreferences("cleaner", MODE_PRIVATE)
             val chosen = prefs.getStringSet("limit", emptySet())!! - prefs.getStringSet("keep", emptySet())!!
-            left.filter { it.key in chosen && now - it.value >= 600_000L }.keys.toList().forEach {
-                restart(it)
-                left.remove(it)
+            left.filter { it.key in chosen && now - it.value >= 600_000L }.keys.toList().forEach { pkg ->
+                if (pkg in activeForeground || audioActive) {
+                    return@forEach
+                }
+                restart(pkg)
+                left.remove(pkg)
             }
             handler.postDelayed(this, 60_000L)
         }
@@ -148,10 +261,11 @@ class MainActivity : Activity() {
     private lateinit var out: TextView
     private lateinit var scoreText: TextView
     private lateinit var scoreSub: TextView
+    private lateinit var reclaimText: TextView
     private lateinit var storageVal: TextView
     private lateinit var storageBar: ProgressBar
-    private lateinit var ramVal: TextView
-    private lateinit var ramBar: ProgressBar
+    private lateinit var tempVal: TextView
+    private lateinit var tempBar: ProgressBar
     private lateinit var batteryPill: TextView
     private lateinit var autoSwitch: Switch
     private lateinit var limitSwitch: Switch
@@ -293,7 +407,6 @@ class MainActivity : Activity() {
             fitsSystemWindows = true
         }
 
-        // Content area holding 3 tabs
         val contentFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
         }
@@ -307,7 +420,6 @@ class MainActivity : Activity() {
         contentFrame.addView(tabApps)
         root.addView(contentFrame)
 
-        // Live status bar above bottom nav
         val statusCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -319,7 +431,7 @@ class MainActivity : Activity() {
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(10) }
         }
-        out = text("Ready to optimize your phone.", 13f, ink).apply {
+        out = text("Deleted files stay in the Recycle Bin for 7 days.", 13f, ink).apply {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
             maxLines = 3
         }
@@ -327,7 +439,6 @@ class MainActivity : Activity() {
         statusCard.addView(out)
         root.addView(statusCard)
 
-        // Bottom Navigation Bar (One UI style)
         val navBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.WHITE)
@@ -349,6 +460,7 @@ class MainActivity : Activity() {
 
         setContentView(root)
         selectTab(0)
+        thread { RecycleBin.purgeExpired(this) }
     }
 
     private fun selectTab(index: Int) {
@@ -367,7 +479,6 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(14), dp(16), dp(20))
         }
 
-        // Hero Health Card
         page.addView(groupCard(darkHeader).apply {
             setPadding(dp(18), dp(18), dp(18), dp(18))
             val topRow = LinearLayout(this@MainActivity).apply {
@@ -391,16 +502,21 @@ class MainActivity : Activity() {
             topRow.addView(scoreText)
             addView(topRow)
 
+            reclaimText = text("Scanning reclaimable space...", 14f, Color.rgb(147, 197, 253), true).apply {
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
+            }
+            addView(reclaimText)
+
             batteryPill = text("Battery: --", 13f, Color.rgb(226, 232, 240)).apply {
                 background = round(Color.rgb(30, 41, 59), 12)
                 setPadding(dp(12), dp(9), dp(12), dp(9))
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
                 setOnClickListener { showBatteryDetails() }
             }
             addView(batteryPill)
 
-            val boostBtn = Button(this@MainActivity).apply {
-                text = "One-Tap Deep Boost"
+            val cleanBtn = Button(this@MainActivity).apply {
+                text = "Review & Clean Temp Files"
                 isAllCaps = false
                 textSize = 15f
                 typeface = Typeface.DEFAULT_BOLD
@@ -408,13 +524,13 @@ class MainActivity : Activity() {
                 setTextColor(Color.WHITE)
                 background = round(accent, 14)
                 layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(12) }
-                setOnClickListener { if (storageOk()) deepBoost() }
+                setOnClickListener { if (storageOk()) reviewTempFiles() }
             }
-            interactiveViews.add(boostBtn)
-            addView(boostBtn)
+            interactiveViews.add(cleanBtn)
+            addView(cleanBtn)
         })
 
-        // Storage & RAM Side by Side
+        // Storage & Thermal Side by Side (No RAM penalty)
         val metricsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
@@ -433,29 +549,29 @@ class MainActivity : Activity() {
             addView(storageVal)
             addView(storageBar)
         }
-        val ramCard = groupCard().apply {
+        val tempCard = groupCard().apply {
             setPadding(dp(16), dp(14), dp(16), dp(14))
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(6) }
-            addView(text("MEMORY (RAM)", 11f, muted, true))
-            ramVal = text("--", 15f, ink, true).apply {
+            addView(text("TEMPERATURE", 11f, muted, true))
+            tempVal = text("--", 15f, ink, true).apply {
                 layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) }
             }
-            ramBar = ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
+            tempBar = ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
                 progressTintList = ColorStateList.valueOf(green)
                 layoutParams = LinearLayout.LayoutParams(-1, dp(10)).apply { topMargin = dp(8) }
             }
-            addView(ramVal)
-            addView(ramBar)
+            addView(tempVal)
+            addView(tempBar)
         }
         metricsRow.addView(storageCard)
-        metricsRow.addView(ramCard)
+        metricsRow.addView(tempCard)
         page.addView(metricsRow)
 
         page.addView(sectionLabel("Quick Actions"))
         page.addView(groupCard().apply {
-            settingRow("Trim Background RAM", "Close idle apps to stop lag") { trimRam() }
-            settingRow("Heaviest Apps & Cache", "Inspect top 15 apps with icons") { showHeavyApps() }
-            settingRow("Clear System App Caches", "Open Android cache cleaner", showDivider = false) {
+            settingRow("Recycle Bin (7 Days)", "Restore or permanently delete cleaned files") { openRecycleBin() }
+            settingRow("Heaviest Apps & Cache", "Open system settings to clear cache or stop apps") { showHeavyApps() }
+            settingRow("Clear System App Caches", "Open Android storage cache cleaner", showDivider = false) {
                 if (storageOk()) startActivity(Intent(StorageManager.ACTION_CLEAR_APP_CACHE))
             }
         })
@@ -474,14 +590,17 @@ class MainActivity : Activity() {
             settingRow("Storage Breakdown", "See space used by videos, photos, and docs") {
                 if (storageOk()) storageBreakdown()
             }
-            settingRow("Find Duplicate Files", "Keep oldest copy, remove extras", showDivider = false) {
+            settingRow("Find Duplicate Files", "Preview full folder paths and pick copies to remove", showDivider = false) {
                 if (storageOk()) findDuplicates()
             }
         })
 
-        page.addView(sectionLabel("Clutter & Large Files"))
+        page.addView(sectionLabel("Safe Clutter Cleanup"))
         page.addView(groupCard().apply {
-            settingRow("Large Files (50 MB+)", "Review and delete big files safely") {
+            settingRow("Old Screenshots (60+ days)", "Clean old screenshots from Pictures and DCIM") {
+                if (storageOk()) pickOldScreenshots()
+            }
+            settingRow("Large Files (50 MB+)", "Review and move big files to Recycle Bin") {
                 if (storageOk()) pickFiles("Large files (50 MB+)") { it.length() > 50_000_000 }
             }
             settingRow("Old Downloads (30+ days)", "Clean forgotten files in Downloads") {
@@ -507,21 +626,21 @@ class MainActivity : Activity() {
         page.addView(groupCard().apply {
             autoSwitch = switchRow(
                 "Weekly Auto Clean",
-                "Deletes temp files automatically while charging"
+                "Moves .tmp and .temp files to Recycle Bin while charging"
             ) { toggleAuto(it) }
             settingRow("Choose Apps to Limit", "Pick apps to stop after 10 min in background") {
                 chooseLimited()
             }
             limitSwitch = switchRow(
                 "10 Min Background Limit",
-                "Requires device owner mode",
+                "Restarts after reboot; skips active media & navigation",
                 showDivider = false
             ) { toggleLimit(it) }
         })
 
         page.addView(sectionLabel("Unused Apps (90+ Days)"))
         page.addView(groupCard().apply {
-            settingRow("Always Keep List", "Banking, UPI, and system apps stay safe") {
+            settingRow("Always Keep List", "Banking, UPI, and system apps are locked automatically") {
                 chooseProtected()
             }
             settingRow("Remove Unused Apps", "Find apps unused for 90+ days") {
@@ -545,6 +664,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refreshDashboard()
+        estimateReclaimable()
     }
 
     private fun refreshDashboard() {
@@ -553,13 +673,9 @@ class MainActivity : Activity() {
         val usedStoragePct = (100 - s.availableBytes * 100 / s.totalBytes).toInt().coerceIn(0, 100)
         storageVal.text = "%.1f GB free".format(s.availableBytes / gb)
         storageBar.progress = usedStoragePct
-
-        val mem = ActivityManager.MemoryInfo()
-        getSystemService(ActivityManager::class.java).getMemoryInfo(mem)
-        val usedRamPct = (100 - mem.availMem * 100 / mem.totalMem).toInt().coerceIn(0, 100)
-        ramVal.text = "${mem.availMem / 1_000_000} MB free"
-        ramBar.progress = usedRamPct
-        ramBar.progressTintList = ColorStateList.valueOf(if (usedRamPct > 85) red else if (usedRamPct > 70) amber else green)
+        storageBar.progressTintList = ColorStateList.valueOf(
+            if (usedStoragePct > 90) red else if (usedStoragePct > 80) amber else accent
+        )
 
         val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) ?: 0
@@ -571,23 +687,63 @@ class MainActivity : Activity() {
             temp >= 37.5 -> "Warm"
             else -> "Cool"
         }
+        tempVal.text = "$temp °C ($tempNote)"
+        tempBar.progress = ((temp / 50.0) * 100).toInt().coerceIn(0, 100)
+        tempBar.progressTintList = ColorStateList.valueOf(if (temp >= 41.0) red else if (temp >= 37.5) amber else green)
         batteryPill.text = "Battery: $level%  |  $temp °C ($tempNote)" + if (charging) "  |  Charging" else ""
 
+        // Health score weighs storage and temperature (not RAM)
         var score = 100
-        if (usedStoragePct > 90) score -= 25 else if (usedStoragePct > 80) score -= 12
-        if (usedRamPct > 85) score -= 25 else if (usedRamPct > 75) score -= 12
-        if (temp >= 41.0) score -= 20 else if (temp >= 38.0) score -= 10
+        if (usedStoragePct > 92) score -= 35
+        else if (usedStoragePct > 85) score -= 20
+        else if (usedStoragePct > 75) score -= 10
+        if (temp >= 42.0) score -= 30
+        else if (temp >= 39.0) score -= 15
+        else if (temp >= 37.5) score -= 5
         score = score.coerceIn(10, 100)
         scoreText.text = "$score"
         scoreText.background = round(if (score >= 80) green else if (score >= 60) amber else red, 14)
         scoreSub.text = when {
-            score >= 80 -> "Phone is running smoothly"
-            score >= 60 -> "Light cleanup recommended"
-            else -> "High load detected, run Deep Boost"
+            score >= 80 -> "Storage and thermals look healthy"
+            score >= 60 -> "Storage cleanup recommended"
+            else -> "Low storage or high heat detected"
         }
 
         autoSwitch.isChecked = getSystemService(JobScheduler::class.java).getPendingJob(1) != null
         limitSwitch.isChecked = Limiter.running
+    }
+
+    private fun estimateReclaimable() {
+        if (!Environment.isExternalStorageManager()) {
+            reclaimText.text = "Grant storage access to see reclaimable space"
+            return
+        }
+        thread {
+            val now = System.currentTimeMillis()
+            val safeTemp = setOf("tmp", "temp")
+            var bytes = RecycleBin.list(this).sumOf { it.size }
+            files().forEach { f ->
+                val ext = f.extension.lowercase()
+                val age = now - f.lastModified()
+                if (ext in safeTemp && age > day) bytes += f.length()
+                else if (ext == "apk" && age > 30 * day) bytes += f.length()
+            }
+            screenshotFiles(60).forEach { bytes += it.length() }
+            val label = formatSize(bytes)
+            runOnUiThread {
+                reclaimText.text = if (bytes > 1_000_000) "You can free ~$label" else "Storage is clean (~$label reclaimable)"
+            }
+        }
+    }
+
+    private fun formatSize(bytes: Long): String {
+        val gb = bytes / 1_000_000_000.0
+        val mb = bytes / 1_000_000.0
+        return when {
+            gb >= 1.0 -> "%.2f GB".format(gb)
+            mb >= 1.0 -> "%.0f MB".format(mb)
+            else -> "${bytes / 1024} KB"
+        }
     }
 
     private fun showBatteryDetails() {
@@ -595,70 +751,115 @@ class MainActivity : Activity() {
         val level = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) ?: 0
         val temp = (battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10.0
         val volt = (battery?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0) ?: 0) / 1000.0
-        val mem = ActivityManager.MemoryInfo()
-        getSystemService(ActivityManager::class.java).getMemoryInfo(mem)
-        out.text = "Battery: $level% at $temp °C (${"%.2f".format(volt)} V)  |  RAM: ${mem.availMem / 1_000_000}/${mem.totalMem / 1_000_000} MB"
+        out.text = "Battery: $level% at $temp °C (${"%.2f".format(volt)} V)"
     }
 
     private fun busy(on: Boolean, message: String? = null) {
         spinner.visibility = if (on) View.VISIBLE else View.GONE
         interactiveViews.forEach { it.isEnabled = !on; it.alpha = if (on) 0.5f else 1f }
         if (message != null) out.text = message
-        if (!on) refreshDashboard()
+        if (!on) {
+            refreshDashboard()
+            estimateReclaimable()
+        }
     }
 
-    private fun deepBoost() {
-        busy(true, "Running Deep Boost...")
+    private fun reviewTempFiles() {
+        busy(true, "Scanning .tmp and .temp files...")
         thread {
-            val types = setOf("tmp", "temp", "log", "crdownload", "part", "bak")
-            var tempCount = 0
-            var bytes = 0L
-            files().forEach {
-                if (it.extension.lowercase() in types && System.currentTimeMillis() - it.lastModified() > day) {
-                    val sz = it.length()
-                    if (it.delete()) {
-                        tempCount++
-                        bytes += sz
+            val safeTypes = setOf("tmp", "temp")
+            val found = files()
+                .filter { it.extension.lowercase() in safeTypes && System.currentTimeMillis() - it.lastModified() > day }
+                .sortedByDescending { it.length() }
+                .take(100)
+                .toList()
+            runOnUiThread {
+                busy(false, if (found.isEmpty()) "No temp files found." else "Found ${found.size} temp files.")
+                if (found.isEmpty()) return@runOnUiThread
+                val ticked = BooleanArray(found.size) { true }
+                AlertDialog.Builder(this)
+                    .setTitle("Move temp files to Recycle Bin?")
+                    .setMultiChoiceItems(
+                        found.map { "${shortPath(it)} (${formatSize(it.length())})" }.toTypedArray(),
+                        ticked
+                    ) { _, i, v -> ticked[i] = v }
+                    .setPositiveButton("Move to Bin") { _, _ ->
+                        val n = found.filterIndexed { i, f -> ticked[i] && RecycleBin.moveToBin(this, f) }.size
+                        out.text = "Moved $n temp files to Recycle Bin."
+                        refreshDashboard()
+                        estimateReclaimable()
                     }
-                }
-            }
-            val emptyRemoved = deleteEmptyDirs()
-            val trimmed = killBackgroundApps()
-            runOnUiThread {
-                busy(
-                    false,
-                    "Boost done: $tempCount temp (${bytes / 1024} KB), $emptyRemoved empty folders, $trimmed apps trimmed."
-                )
+                    .setNegativeButton("Cancel", null).show()
             }
         }
     }
 
-    private fun trimRam() {
-        busy(true, "Trimming background processes...")
+    private fun openRecycleBin() {
+        val entries = RecycleBin.list(this)
+        if (entries.isEmpty()) {
+            out.text = "Recycle Bin is empty."
+            return
+        }
+        val ticked = BooleanArray(entries.size)
+        val items = entries.map { e ->
+            val name = File(e.originalPath).name
+            val daysLeft = (7 - (System.currentTimeMillis() - e.deletedAt) / day).coerceIn(1, 7)
+            "$name (${formatSize(e.size)}, ${daysLeft}d left)"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("Recycle Bin (${entries.size} files)")
+            .setMultiChoiceItems(items, ticked) { _, i, v -> ticked[i] = v }
+            .setPositiveButton("Restore ticked") { _, _ ->
+                val n = entries.filterIndexed { i, e -> ticked[i] && RecycleBin.restore(this, e) }.size
+                out.text = "Restored $n files."
+                refreshDashboard()
+                estimateReclaimable()
+            }
+            .setNeutralButton("Delete forever") { _, _ ->
+                val n = entries.filterIndexed { i, e -> ticked[i] && RecycleBin.deletePermanently(this, e) }.size
+                out.text = "Permanently deleted $n files."
+                refreshDashboard()
+                estimateReclaimable()
+            }
+            .setNegativeButton("Close", null).show()
+    }
+
+    private fun screenshotFiles(olderThanDays: Int): List<File> {
+        val cutoff = System.currentTimeMillis() - olderThanDays * day
+        val imgExt = setOf("png", "jpg", "jpeg", "webp")
+        val dirs = listOf(
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Screenshots"),
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM), "Screenshots")
+        )
+        return dirs.filter { it.exists() && it.isDirectory }.flatMap { dir ->
+            dir.walkTopDown().filter { it.isFile && it.extension.lowercase() in imgExt && it.lastModified() < cutoff }.toList()
+        }.sortedByDescending { it.length() }.take(100)
+    }
+
+    private fun pickOldScreenshots() {
+        busy(true, "Scanning screenshots older than 60 days...")
         thread {
-            val memBefore = ActivityManager.MemoryInfo()
-            getSystemService(ActivityManager::class.java).getMemoryInfo(memBefore)
-            val trimmed = killBackgroundApps()
-            Thread.sleep(400)
-            val memAfter = ActivityManager.MemoryInfo()
-            getSystemService(ActivityManager::class.java).getMemoryInfo(memAfter)
-            val gained = ((memAfter.availMem - memBefore.availMem) / 1_000_000).coerceAtLeast(0)
+            val found = screenshotFiles(60)
             runOnUiThread {
-                busy(false, "Trimmed $trimmed background apps. Freed ~$gained MB of RAM.")
+                busy(false, if (found.isEmpty()) "No old screenshots found." else "Found ${found.size} old screenshots.")
+                if (found.isEmpty()) return@runOnUiThread
+                val ticked = BooleanArray(found.size)
+                AlertDialog.Builder(this)
+                    .setTitle("Old Screenshots (60+ days)")
+                    .setMultiChoiceItems(
+                        found.map { "${it.name} (${formatSize(it.length())})" }.toTypedArray(),
+                        ticked
+                    ) { _, i, v -> ticked[i] = v }
+                    .setPositiveButton("Move to Bin") { _, _ ->
+                        val n = found.filterIndexed { i, f -> ticked[i] && RecycleBin.moveToBin(this, f) }.size
+                        out.text = "Moved $n screenshots to Recycle Bin."
+                        refreshDashboard()
+                        estimateReclaimable()
+                    }
+                    .setNegativeButton("Cancel", null).show()
             }
         }
-    }
-
-    private fun killBackgroundApps(): Int {
-        val am = getSystemService(ActivityManager::class.java)
-        var count = 0
-        userApps().filter { !isProtected(it) }.forEach { app ->
-            runCatching {
-                am.killBackgroundProcesses(app.packageName)
-                count++
-            }
-        }
-        return count
     }
 
     private fun showHeavyApps() {
@@ -749,18 +950,17 @@ class MainActivity : Activity() {
                     else -> other += len
                 }
             }
-            val mb = 1_000_000L
             runOnUiThread {
                 busy(false, "Storage breakdown ready.")
                 AlertDialog.Builder(this)
                     .setTitle("Storage Breakdown")
                     .setMessage(
-                        "Videos: ${videos / mb} MB\n" +
-                            "Images: ${images / mb} MB\n" +
-                            "Audio: ${audio / mb} MB\n" +
-                            "Docs & Zips: ${docs / mb} MB\n" +
-                            "APKs: ${apks / mb} MB\n" +
-                            "Other: ${other / mb} MB"
+                        "Videos: ${formatSize(videos)}\n" +
+                            "Images: ${formatSize(images)}\n" +
+                            "Audio: ${formatSize(audio)}\n" +
+                            "Docs & Zips: ${formatSize(docs)}\n" +
+                            "APKs: ${formatSize(apks)}\n" +
+                            "Other: ${formatSize(other)}"
                     )
                     .setPositiveButton("OK", null)
                     .show()
@@ -785,30 +985,18 @@ class MainActivity : Activity() {
                 AlertDialog.Builder(this)
                     .setTitle("Old Downloads (30+ days)")
                     .setMultiChoiceItems(
-                        found.map { "${it.name} (${it.length() / 1_000_000} MB)" }.toTypedArray(),
+                        found.map { "${it.name} (${formatSize(it.length())})" }.toTypedArray(),
                         ticked
                     ) { _, i, v -> ticked[i] = v }
-                    .setPositiveButton("Delete ticked") { _, _ ->
-                        val n = found.filterIndexed { i, f -> ticked[i] && f.delete() }.size
-                        out.text = "Deleted $n old downloads."
+                    .setPositiveButton("Move to Bin") { _, _ ->
+                        val n = found.filterIndexed { i, f -> ticked[i] && RecycleBin.moveToBin(this, f) }.size
+                        out.text = "Moved $n old downloads to Recycle Bin."
                         refreshDashboard()
+                        estimateReclaimable()
                     }
                     .setNegativeButton("Cancel", null).show()
             }
         }
-    }
-
-    private fun deleteEmptyDirs(): Int {
-        var count = 0
-        val root = Environment.getExternalStorageDirectory()
-        root.walkBottomUp()
-            .onEnter { it.name != "Android" && !it.name.startsWith(".") }
-            .filter { it.isDirectory && it != root }
-            .forEach { dir ->
-                val list = dir.listFiles()
-                if (list != null && list.isEmpty() && dir.delete()) count++
-            }
-        return count
     }
 
     private fun pickFiles(title: String, match: (File) -> Boolean) {
@@ -821,17 +1009,23 @@ class MainActivity : Activity() {
                 val ticked = BooleanArray(found.size)
                 AlertDialog.Builder(this).setTitle(title)
                     .setMultiChoiceItems(
-                        found.map { "${it.name} (${it.length() / 1_000_000} MB)" }.toTypedArray(),
+                        found.map { "${shortPath(it)} (${formatSize(it.length())})" }.toTypedArray(),
                         ticked
                     ) { _, i, v -> ticked[i] = v }
-                    .setPositiveButton("Delete ticked") { _, _ ->
-                        val n = found.filterIndexed { i, f -> ticked[i] && f.delete() }.size
-                        out.text = "Deleted $n files."
+                    .setPositiveButton("Move to Bin") { _, _ ->
+                        val n = found.filterIndexed { i, f -> ticked[i] && RecycleBin.moveToBin(this, f) }.size
+                        out.text = "Moved $n files to Recycle Bin."
                         refreshDashboard()
+                        estimateReclaimable()
                     }
                     .setNegativeButton("Cancel", null).show()
             }
         }
+    }
+
+    private fun shortPath(f: File): String {
+        val root = Environment.getExternalStorageDirectory().absolutePath
+        return f.absolutePath.removePrefix(root).trimStart('/')
     }
 
     private fun toggleAuto(enable: Boolean) {
@@ -844,13 +1038,14 @@ class MainActivity : Activity() {
                 JobInfo.Builder(1, ComponentName(this, AutoClean::class.java))
                     .setPeriodic(7 * day).setRequiresCharging(true).setPersisted(true).build()
             )
-            out.text = "Weekly auto clean is on. Runs while charging."
+            out.text = "Weekly auto clean is on. Moves .tmp/.temp to Recycle Bin while charging."
         }
         refreshDashboard()
     }
 
     private fun toggleLimit(enable: Boolean) {
         if (!enable) {
+            prefs.edit().putBoolean("limit_on", false).apply()
             stopService(Intent(this, Limiter::class.java))
             out.text = "Background limit is off."
             refreshDashboard()
@@ -866,6 +1061,7 @@ class MainActivity : Activity() {
             return
         }
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+        prefs.edit().putBoolean("limit_on", true).apply()
         startForegroundService(Intent(this, Limiter::class.java))
         out.text = "Background limit is on."
         Handler(Looper.getMainLooper()).postDelayed({ refreshDashboard() }, 300)
@@ -887,6 +1083,7 @@ class MainActivity : Activity() {
     }
 
     private fun silentOff() {
+        prefs.edit().putBoolean("limit_on", false).apply()
         stopService(Intent(this, Limiter::class.java))
         val dpm = getSystemService(DevicePolicyManager::class.java)
         out.text = if (dpm.isDeviceOwnerApp(packageName)) {
@@ -942,30 +1139,39 @@ class MainActivity : Activity() {
                 }.map { it.get() }.groupBy({ it.first }, { it.second }).values.filter { it.size > 1 }
             }
             val sameSize = all.groupBy { it.length() }.values.filter { it.size > 1 }
-            val extra = narrow(narrow(sameSize, 65536), Long.MAX_VALUE)
-                .flatMap { it.sortedBy { f -> f.lastModified() }.drop(1) }
+            val groups = narrow(narrow(sameSize, 65536), Long.MAX_VALUE)
             pool.shutdown()
             runOnUiThread {
                 busy(false)
-                confirmDuplicates(extra)
+                confirmDuplicates(groups)
             }
         }
     }
 
-    private fun confirmDuplicates(extra: List<File>) {
-        if (extra.isEmpty()) {
+    private fun confirmDuplicates(groups: List<List<File>>) {
+        if (groups.isEmpty()) {
             out.text = "No duplicate files found."
             return
         }
-        val mb = extra.sumOf { it.length() } / 1_000_000
+        val items = mutableListOf<Pair<File, Boolean>>()
+        groups.forEach { group ->
+            val sorted = group.sortedBy { it.lastModified() }
+            sorted.forEachIndexed { idx, file -> items.add(file to (idx > 0)) }
+        }
+        val labels = items.map { (f, isDup) ->
+            val tag = if (isDup) "[Duplicate]" else "[Keep oldest]"
+            "$tag ${shortPath(f)} (${formatSize(f.length())})"
+        }.toTypedArray()
+        val ticked = items.map { it.second }.toBooleanArray()
+
         AlertDialog.Builder(this)
-            .setTitle("Delete ${extra.size} duplicates ($mb MB)?")
-            .setMessage("The oldest copy of each file stays.\n\n" + extra.take(15).joinToString("\n") { it.name })
-            .setPositiveButton("Delete") { _, _ ->
-                busy(true, "Deleting...")
+            .setTitle("Select duplicates to move to Bin")
+            .setMultiChoiceItems(labels, ticked) { _, i, v -> ticked[i] = v }
+            .setPositiveButton("Move ticked to Bin") { _, _ ->
+                busy(true, "Moving to Recycle Bin...")
                 thread {
-                    val n = extra.count { it.delete() }
-                    runOnUiThread { busy(false, "Deleted $n duplicate files.") }
+                    val n = items.filterIndexed { i, p -> ticked[i] && RecycleBin.moveToBin(this, p.first) }.size
+                    runOnUiThread { busy(false, "Moved $n duplicate files to Recycle Bin.") }
                 }
             }
             .setNegativeButton("Cancel", null).show()
@@ -978,7 +1184,7 @@ class MainActivity : Activity() {
 
     private fun label(a: ApplicationInfo) = a.loadLabel(packageManager).toString()
 
-    private fun isProtected(a: ApplicationInfo): Boolean {
+    private fun isAutoProtected(a: ApplicationInfo): Boolean {
         val id = "${a.packageName} ${label(a)}".lowercase()
         val keyboards = getSystemService(InputMethodManager::class.java).enabledInputMethodList.map { it.packageName }
         val admins = getSystemService(DevicePolicyManager::class.java).activeAdmins?.map { it.packageName }.orEmpty()
@@ -988,22 +1194,42 @@ class MainActivity : Activity() {
             Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0
         )?.activityInfo?.packageName
         return financeWords.any { it in id } ||
-            a.packageName in prefs.getStringSet("keep", emptySet())!! ||
             a.packageName in keyboards || a.packageName in admins ||
             a.packageName in services || a.packageName == home
     }
 
+    private fun isProtected(a: ApplicationInfo): Boolean {
+        return isAutoProtected(a) || a.packageName in prefs.getStringSet("keep", emptySet())!!
+    }
+
     private fun chooseProtected() {
         val apps = userApps().sortedBy { label(it).lowercase() }
-        val keep = prefs.getStringSet("keep", emptySet())!!
-        val checked = apps.map { it.packageName in keep || isProtected(it) }.toBooleanArray()
-        AlertDialog.Builder(this)
-            .setTitle("Tick apps to always keep")
-            .setMultiChoiceItems(apps.map { label(it) }.toTypedArray(), checked) { _, i, v -> checked[i] = v }
+        val manualKeep = prefs.getStringSet("keep", emptySet())!!
+        val autoFlags = apps.map { isAutoProtected(it) }
+        val checked = apps.mapIndexed { i, app -> autoFlags[i] || app.packageName in manualKeep }.toBooleanArray()
+        val labels = apps.mapIndexed { i, app ->
+            if (autoFlags[i]) "${label(app)}  [Locked]" else label(app)
+        }.toTypedArray()
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Always Keep (Locked apps cannot be removed)")
+            .setMultiChoiceItems(labels, checked) { d, i, v ->
+                if (autoFlags[i] && !v) {
+                    checked[i] = true
+                    (d as AlertDialog).listView.setItemChecked(i, true)
+                    Toast.makeText(this, "Banking and system apps are locked for safety.", Toast.LENGTH_SHORT).show()
+                } else {
+                    checked[i] = v
+                }
+            }
             .setPositiveButton("Save") { _, _ ->
-                val chosen = apps.filterIndexed { i, _ -> checked[i] }.map { it.packageName }.toSet()
+                val chosen = apps.filterIndexed { i, _ -> !autoFlags[i] && checked[i] }.map { it.packageName }.toSet()
                 prefs.edit().putStringSet("keep", chosen).putBoolean("reviewed", true).apply()
-            }.show()
+                out.text = "Saved ${chosen.size} manual apps to Always Keep."
+            }
+            .setNegativeButton("Cancel", null)
+            .create()
+        dialog.show()
     }
 
     private fun usageOk(): Boolean {
