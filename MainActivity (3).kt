@@ -1,5 +1,7 @@
 package com.example.cleaner
 
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.*
 import android.app.admin.DeviceAdminReceiver
 import android.app.admin.DevicePolicyManager
@@ -23,10 +25,13 @@ import android.os.storage.StorageManager
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
@@ -67,6 +72,123 @@ class AutoClean : JobService() {
     }
 
     override fun onStopJob(params: JobParameters) = true
+}
+
+class CacheCleanerService : AccessibilityService() {
+    companion object {
+        @Volatile
+        var connected = false
+        @Volatile
+        var active = false
+        val queue = ConcurrentLinkedQueue<String>()
+        @Volatile
+        var cleanedCount = 0
+    }
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var lastStepTime = 0L
+
+    override fun onServiceConnected() {
+        connected = true
+        serviceInfo = AccessibilityServiceInfo().apply {
+            eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+            feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
+            flags = AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+            notificationTimeout = 150
+            packageNames = arrayOf("com.android.settings")
+        }
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (!active) return
+        val now = System.currentTimeMillis()
+        if (now - lastStepTime < 350L) return
+        val root = rootInActiveWindow ?: return
+
+        // Step 1: If we are on the Storage screen, look for "Clear cache"
+        val clearCacheNode = findNodeByText(root, listOf("Clear cache"))
+        if (clearCacheNode != null) {
+            lastStepTime = now
+            if (clearCacheNode.isEnabled) {
+                clickNode(clearCacheNode)
+                cleanedCount++
+            }
+            handler.postDelayed({ moveNext() }, 450L)
+            return
+        }
+
+        // Step 2: On App info screen, look for "Storage" or "Storage & cache"
+        val storageNode = findNodeByText(root, listOf("Storage & cache", "Storage and cache", "Storage"))
+        if (storageNode != null) {
+            lastStepTime = now
+            clickNode(storageNode)
+            return
+        }
+
+        // Step 3: If Storage is off-screen (common on Samsung One UI), scroll down
+        val scrollable = findScrollable(root)
+        if (scrollable != null) {
+            lastStepTime = now
+            scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+        }
+    }
+
+    private fun moveNext() {
+        val nextPkg = queue.poll()
+        if (nextPkg != null) {
+            val i = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$nextPkg"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            startActivity(i)
+        } else {
+            active = false
+            val back = Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            startActivity(back)
+            Toast.makeText(this, "Auto cache clean finished ($cleanedCount cleared)", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun findNodeByText(root: AccessibilityNodeInfo, labels: List<String>): AccessibilityNodeInfo? {
+        for (label in labels) {
+            val nodes = root.findAccessibilityNodeInfosByText(label)
+            if (!nodes.isNullOrEmpty()) {
+                val exact = nodes.firstOrNull { it.text?.toString()?.equals(label, ignoreCase = true) == true }
+                return exact ?: nodes.first()
+            }
+        }
+        return null
+    }
+
+    private fun clickNode(node: AccessibilityNodeInfo) {
+        var current: AccessibilityNodeInfo? = node
+        while (current != null) {
+            if (current.isClickable) {
+                current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                return
+            }
+            current = current.parent
+        }
+    }
+
+    private fun findScrollable(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        if (node.isScrollable) return node
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val found = findScrollable(child)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    override fun onInterrupt() {
+        active = false
+    }
+
+    override fun onDestroy() {
+        connected = false
+        active = false
+        super.onDestroy()
+    }
 }
 
 class Limiter : Service() {
@@ -330,15 +452,13 @@ class MainActivity : Activity() {
             addView(out)
         })
 
-        // Speed & Memory
+        // Speed & Cache Cleaner
         page.addView(card().apply {
-            addView(text("Speed & Memory", 17f, ink, true))
-            addView(text("Free RAM and inspect bloated apps.", 13f, muted))
+            addView(text("Speed & Auto Cache Cleaner", 17f, ink, true))
+            addView(text("Clear app caches automatically and free up RAM.", 13f, muted))
+            actionButton("Auto Clear All App Caches") { autoCleanAllCaches() }
+            actionButton("Heaviest Apps (Tap to Auto-Clear Cache)") { showHeavyApps() }
             actionButton("Trim Background RAM") { trimRam() }
-            actionButton("Heaviest Apps & Cache Finder") { showHeavyApps() }
-            actionButton("Clear App Caches (System)") {
-                if (storageOk()) startActivity(Intent(StorageManager.ACTION_CLEAR_APP_CACHE))
-            }
         })
 
         // Storage Cleanup
@@ -392,6 +512,62 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refreshDashboard()
+    }
+
+    private fun ensureAccessibility(): Boolean {
+        if (CacheCleanerService.connected) return true
+        AlertDialog.Builder(this)
+            .setTitle("Enable Auto Cache Cleaner")
+            .setMessage("To clear caches automatically when you tap an app, turn on 'Safe Cleaner Pro' in Installed Apps under Accessibility settings.")
+            .setPositiveButton("Open Settings") { _, _ ->
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+        return false
+    }
+
+    private fun startAutoCacheClean(packages: List<String>) {
+        if (packages.isEmpty()) {
+            out.text = "No apps with cache found."
+            return
+        }
+        if (!ensureAccessibility()) return
+        CacheCleanerService.queue.clear()
+        CacheCleanerService.queue.addAll(packages)
+        CacheCleanerService.cleanedCount = 0
+        CacheCleanerService.active = true
+        val first = CacheCleanerService.queue.poll() ?: return
+        out.text = "Auto-cleaning cache for ${packages.size} app(s)..."
+        startActivity(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$first"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }
+
+    private fun autoCleanAllCaches() {
+        if (!usageOk()) return
+        if (!ensureAccessibility()) return
+        busy(true, "Finding apps with cache...")
+        thread {
+            val ssm = getSystemService(StorageStatsManager::class.java)
+            val user = Process.myUserHandle()
+            val pkgs = userApps().mapNotNull { app ->
+                runCatching {
+                    val stats = ssm.queryStatsForPackage(StorageManager.UUID_DEFAULT, app.packageName, user)
+                    if (stats.cacheBytes > 1_000_000L) app.packageName to stats.cacheBytes else null
+                }.getOrNull()
+            }.sortedByDescending { it.second }.map { it.first }
+
+            runOnUiThread {
+                busy(false)
+                if (pkgs.isEmpty()) {
+                    out.text = "All app caches are already under 1 MB."
+                } else {
+                    startAutoCacheClean(pkgs)
+                }
+            }
+        }
     }
 
     private fun refreshDashboard() {
@@ -525,21 +701,18 @@ class MainActivity : Activity() {
                     val total = stats.appBytes + stats.dataBytes
                     Triple(app, total, stats.cacheBytes)
                 }.getOrNull()
-            }.sortedByDescending { it.second }.take(15)
+            }.sortedByDescending { it.third }.take(20)
 
             runOnUiThread {
-                busy(false, if (list.isEmpty()) "Could not read app sizes." else "Top ${list.size} heaviest apps.")
+                busy(false, if (list.isEmpty()) "Could not read app sizes." else "Top ${list.size} apps sorted by cache.")
                 if (list.isEmpty()) return@runOnUiThread
                 val labels = list.map { (app, total, cache) ->
-                    "${label(app)}  (${total / 1_000_000} MB, cache ${cache / 1_000_000} MB)"
+                    "${label(app)}  (cache ${cache / 1_000_000} MB, total ${total / 1_000_000} MB)"
                 }.toTypedArray()
                 AlertDialog.Builder(this)
-                    .setTitle("Tap an app to clear cache or force stop")
+                    .setTitle("Tap an app to auto-clear its cache")
                     .setItems(labels) { _, i ->
-                        val pkg = list[i].first.packageName
-                        startActivity(
-                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$pkg"))
-                        )
+                        startAutoCacheClean(listOf(list[i].first.packageName))
                     }
                     .setNegativeButton("Close", null).show()
             }
