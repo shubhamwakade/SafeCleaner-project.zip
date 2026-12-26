@@ -1,7 +1,5 @@
 package com.example.cleaner
 
-import android.accessibilityservice.AccessibilityService
-import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.*
 import android.app.admin.DeviceAdminReceiver
 import android.app.admin.DevicePolicyManager
@@ -25,13 +23,10 @@ import android.os.storage.StorageManager
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
-import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import java.io.File
 import java.security.MessageDigest
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
@@ -72,123 +67,6 @@ class AutoClean : JobService() {
     }
 
     override fun onStopJob(params: JobParameters) = true
-}
-
-class CacheCleanerService : AccessibilityService() {
-    companion object {
-        @Volatile
-        var connected = false
-        @Volatile
-        var active = false
-        val queue = ConcurrentLinkedQueue<String>()
-        @Volatile
-        var cleanedCount = 0
-    }
-
-    private val handler = Handler(Looper.getMainLooper())
-    private var lastStepTime = 0L
-
-    override fun onServiceConnected() {
-        connected = true
-        serviceInfo = AccessibilityServiceInfo().apply {
-            eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
-            feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
-            flags = AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
-            notificationTimeout = 150
-            packageNames = arrayOf("com.android.settings")
-        }
-    }
-
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (!active) return
-        val now = System.currentTimeMillis()
-        if (now - lastStepTime < 350L) return
-        val root = rootInActiveWindow ?: return
-
-        // Step 1: If we are on the Storage screen, look for "Clear cache"
-        val clearCacheNode = findNodeByText(root, listOf("Clear cache"))
-        if (clearCacheNode != null) {
-            lastStepTime = now
-            if (clearCacheNode.isEnabled) {
-                clickNode(clearCacheNode)
-                cleanedCount++
-            }
-            handler.postDelayed({ moveNext() }, 450L)
-            return
-        }
-
-        // Step 2: On App info screen, look for "Storage" or "Storage & cache"
-        val storageNode = findNodeByText(root, listOf("Storage & cache", "Storage and cache", "Storage"))
-        if (storageNode != null) {
-            lastStepTime = now
-            clickNode(storageNode)
-            return
-        }
-
-        // Step 3: If Storage is off-screen (common on Samsung One UI), scroll down
-        val scrollable = findScrollable(root)
-        if (scrollable != null) {
-            lastStepTime = now
-            scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
-        }
-    }
-
-    private fun moveNext() {
-        val nextPkg = queue.poll()
-        if (nextPkg != null) {
-            val i = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$nextPkg"))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            startActivity(i)
-        } else {
-            active = false
-            val back = Intent(this, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            startActivity(back)
-            Toast.makeText(this, "Auto cache clean finished ($cleanedCount cleared)", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun findNodeByText(root: AccessibilityNodeInfo, labels: List<String>): AccessibilityNodeInfo? {
-        for (label in labels) {
-            val nodes = root.findAccessibilityNodeInfosByText(label)
-            if (!nodes.isNullOrEmpty()) {
-                val exact = nodes.firstOrNull { it.text?.toString()?.equals(label, ignoreCase = true) == true }
-                return exact ?: nodes.first()
-            }
-        }
-        return null
-    }
-
-    private fun clickNode(node: AccessibilityNodeInfo) {
-        var current: AccessibilityNodeInfo? = node
-        while (current != null) {
-            if (current.isClickable) {
-                current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                return
-            }
-            current = current.parent
-        }
-    }
-
-    private fun findScrollable(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        if (node.isScrollable) return node
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            val found = findScrollable(child)
-            if (found != null) return found
-        }
-        return null
-    }
-
-    override fun onInterrupt() {
-        active = false
-    }
-
-    override fun onDestroy() {
-        connected = false
-        active = false
-        super.onDestroy()
-    }
 }
 
 class Limiter : Service() {
@@ -275,9 +153,14 @@ class MainActivity : Activity() {
     private lateinit var ramVal: TextView
     private lateinit var ramBar: ProgressBar
     private lateinit var batteryPill: TextView
-    private lateinit var autoBtn: Button
-    private lateinit var limitBtn: Button
+    private lateinit var autoSwitch: Switch
+    private lateinit var limitSwitch: Switch
     private lateinit var spinner: ProgressBar
+
+    private lateinit var tabOverview: ScrollView
+    private lateinit var tabCleanup: ScrollView
+    private lateinit var tabApps: ScrollView
+    private val navButtons = mutableListOf<TextView>()
 
     private val prefs by lazy { getSharedPreferences("cleaner", MODE_PRIVATE) }
     private val day = 86_400_000L
@@ -288,22 +171,21 @@ class MainActivity : Activity() {
         "aadhaar", "authenticator", "otp"
     )
 
-    private val buttons = mutableListOf<Button>()
+    private val interactiveViews = mutableListOf<View>()
 
-    private val bgPage = Color.rgb(241, 245, 249)
+    private val bgPage = Color.rgb(242, 244, 247)
     private val darkHeader = Color.rgb(15, 23, 42)
     private val accent = Color.rgb(37, 99, 235)
-    private val accentSoft = Color.rgb(239, 246, 255)
     private val green = Color.rgb(22, 163, 74)
     private val amber = Color.rgb(217, 119, 6)
     private val red = Color.rgb(220, 38, 38)
     private val ink = Color.rgb(15, 23, 42)
     private val muted = Color.rgb(100, 116, 139)
-    private val border = Color.rgb(226, 232, 240)
+    private val dividerColor = Color.rgb(235, 238, 242)
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-    private fun round(color: Int, radius: Int = 16, strokeColor: Int? = null) = GradientDrawable().apply {
+    private fun round(color: Int, radius: Int = 20, strokeColor: Int? = null) = GradientDrawable().apply {
         setColor(color)
         cornerRadius = dp(radius).toFloat()
         if (strokeColor != null) setStroke(dp(1), strokeColor)
@@ -317,43 +199,87 @@ class MainActivity : Activity() {
             if (bold) typeface = Typeface.DEFAULT_BOLD
         }
 
-    private fun card(bg: Int = Color.WHITE, stroke: Int? = border) = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        background = round(bg, 18, stroke)
-        setPadding(dp(16), dp(16), dp(16), dp(16))
-        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
+    private fun sectionLabel(title: String) = text(title, 13f, muted, true).apply {
+        setPadding(dp(8), dp(14), dp(8), dp(6))
     }
 
-    private fun LinearLayout.actionButton(
-        label: String,
-        primary: Boolean = false,
+    private fun groupCard(bg: Int = Color.WHITE) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = round(bg, 20)
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) }
+    }
+
+    private fun addDivider(parent: LinearLayout) {
+        parent.addView(View(this).apply {
+            setBackgroundColor(dividerColor)
+            layoutParams = LinearLayout.LayoutParams(-1, dp(1)).apply {
+                leftMargin = dp(18)
+                rightMargin = dp(18)
+            }
+        })
+    }
+
+    private fun LinearLayout.settingRow(
+        title: String,
+        subtitle: String,
+        subtitleColor: Int = accent,
         danger: Boolean = false,
+        showDivider: Boolean = true,
         action: () -> Unit
-    ): Button {
-        val bg = when {
-            primary -> accent
-            danger -> Color.rgb(254, 242, 242)
-            else -> accentSoft
-        }
-        val fg = when {
-            primary -> Color.WHITE
-            danger -> red
-            else -> accent
-        }
-        val b = Button(this@MainActivity).apply {
-            text = label
-            isAllCaps = false
-            textSize = 15f
-            typeface = Typeface.DEFAULT_BOLD
-            stateListAnimator = null
-            setTextColor(fg)
-            background = round(bg, 14)
-            layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(8) }
+    ) {
+        val row = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18), dp(14), dp(18), dp(14))
+            isClickable = true
+            isFocusable = true
             setOnClickListener { action() }
         }
-        buttons.add(b)
-        addView(b)
-        return b
+        val col = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        col.addView(text(title, 16f, if (danger) red else ink, false))
+        if (subtitle.isNotEmpty()) {
+            col.addView(text(subtitle, 13f, if (danger) red else subtitleColor).apply {
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) }
+            })
+        }
+        row.addView(col)
+        row.addView(text("›", 22f, muted))
+        interactiveViews.add(row)
+        addView(row)
+        if (showDivider) addDivider(this)
+    }
+
+    private fun LinearLayout.switchRow(
+        title: String,
+        subtitle: String,
+        showDivider: Boolean = true,
+        onToggle: (Boolean) -> Unit
+    ): Switch {
+        val row = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18), dp(14), dp(18), dp(14))
+        }
+        val col = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(12) }
+        }
+        col.addView(text(title, 16f, ink))
+        col.addView(text(subtitle, 13f, muted).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) }
+        })
+        val sw = Switch(this@MainActivity).apply {
+            setOnClickListener { onToggle(isChecked) }
+        }
+        row.addView(col)
+        row.addView(sw)
+        interactiveViews.add(sw)
+        addView(row)
+        if (showDivider) addDivider(this)
+        return sw
     }
 
     override fun onCreate(b: Bundle?) {
@@ -361,14 +287,89 @@ class MainActivity : Activity() {
         window.statusBarColor = bgPage
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
 
-        val page = LinearLayout(this).apply {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(20), dp(16), dp(28))
+            setBackgroundColor(bgPage)
+            fitsSystemWindows = true
         }
 
-        // Top Dashboard Card
-        page.addView(card(darkHeader, null).apply {
-            layoutParams = LinearLayout.LayoutParams(-1, -2)
+        // Content area holding 3 tabs
+        val contentFrame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+        }
+
+        tabOverview = buildOverviewTab()
+        tabCleanup = buildCleanupTab()
+        tabApps = buildAppsTab()
+
+        contentFrame.addView(tabOverview)
+        contentFrame.addView(tabCleanup)
+        contentFrame.addView(tabApps)
+        root.addView(contentFrame)
+
+        // Live status bar above bottom nav
+        val statusCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            elevation = dp(4).toFloat()
+        }
+        spinner = ProgressBar(this).apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(10) }
+        }
+        out = text("Ready to optimize your phone.", 13f, ink).apply {
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            maxLines = 3
+        }
+        statusCard.addView(spinner)
+        statusCard.addView(out)
+        root.addView(statusCard)
+
+        // Bottom Navigation Bar (One UI style)
+        val navBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(8), dp(8), dp(8), dp(12))
+            elevation = dp(8).toFloat()
+        }
+        val tabs = listOf("Overview", "Cleanup", "Apps")
+        tabs.forEachIndexed { idx, label ->
+            val btn = text(label, 14f, muted, true).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(10), dp(8), dp(10))
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                setOnClickListener { selectTab(idx) }
+            }
+            navButtons.add(btn)
+            navBar.addView(btn)
+        }
+        root.addView(navBar)
+
+        setContentView(root)
+        selectTab(0)
+    }
+
+    private fun selectTab(index: Int) {
+        tabOverview.visibility = if (index == 0) View.VISIBLE else View.GONE
+        tabCleanup.visibility = if (index == 1) View.VISIBLE else View.GONE
+        tabApps.visibility = if (index == 2) View.VISIBLE else View.GONE
+        navButtons.forEachIndexed { i, tv ->
+            tv.setTextColor(if (i == index) accent else muted)
+            tv.background = if (i == index) round(Color.rgb(239, 246, 255), 14) else null
+        }
+    }
+
+    private fun buildOverviewTab(): ScrollView {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(20))
+        }
+
+        // Hero Health Card
+        page.addView(groupCard(darkHeader).apply {
+            setPadding(dp(18), dp(18), dp(18), dp(18))
             val topRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -377,11 +378,11 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
             }
-            titleCol.addView(text("Safe Cleaner Pro", 24f, Color.WHITE, true))
+            titleCol.addView(text("Safe Cleaner Pro", 22f, Color.WHITE, true))
             scoreSub = text("Checking phone health...", 13f, Color.rgb(148, 163, 184))
             titleCol.addView(scoreSub)
 
-            scoreText = text("--", 28f, Color.WHITE, true).apply {
+            scoreText = text("--", 26f, Color.WHITE, true).apply {
                 gravity = Gravity.CENTER
                 background = round(green, 14)
                 setPadding(dp(14), dp(8), dp(14), dp(8))
@@ -391,45 +392,57 @@ class MainActivity : Activity() {
             addView(topRow)
 
             batteryPill = text("Battery: --", 13f, Color.rgb(226, 232, 240)).apply {
-                background = round(Color.rgb(30, 41, 59), 10)
-                setPadding(dp(12), dp(8), dp(12), dp(8))
+                background = round(Color.rgb(30, 41, 59), 12)
+                setPadding(dp(12), dp(9), dp(12), dp(9))
                 layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
                 setOnClickListener { showBatteryDetails() }
             }
             addView(batteryPill)
 
-            actionButton("One-Tap Deep Boost", primary = true) {
-                if (storageOk()) deepBoost()
+            val boostBtn = Button(this@MainActivity).apply {
+                text = "One-Tap Deep Boost"
+                isAllCaps = false
+                textSize = 15f
+                typeface = Typeface.DEFAULT_BOLD
+                stateListAnimator = null
+                setTextColor(Color.WHITE)
+                background = round(accent, 14)
+                layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(12) }
+                setOnClickListener { if (storageOk()) deepBoost() }
             }
+            interactiveViews.add(boostBtn)
+            addView(boostBtn)
         })
 
-        // Storage & RAM Meters
+        // Storage & RAM Side by Side
         val metricsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
         }
-        val storageCard = card().apply {
+        val storageCard = groupCard().apply {
+            setPadding(dp(16), dp(14), dp(16), dp(14))
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) }
             addView(text("STORAGE", 11f, muted, true))
-            storageVal = text("--", 14f, ink, true).apply {
+            storageVal = text("--", 15f, ink, true).apply {
                 layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) }
             }
             storageBar = ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
                 progressTintList = ColorStateList.valueOf(accent)
-                layoutParams = LinearLayout.LayoutParams(-1, dp(12)).apply { topMargin = dp(6) }
+                layoutParams = LinearLayout.LayoutParams(-1, dp(10)).apply { topMargin = dp(8) }
             }
             addView(storageVal)
             addView(storageBar)
         }
-        val ramCard = card().apply {
+        val ramCard = groupCard().apply {
+            setPadding(dp(16), dp(14), dp(16), dp(14))
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(6) }
             addView(text("MEMORY (RAM)", 11f, muted, true))
-            ramVal = text("--", 14f, ink, true).apply {
+            ramVal = text("--", 15f, ink, true).apply {
                 layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) }
             }
             ramBar = ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
                 progressTintList = ColorStateList.valueOf(green)
-                layoutParams = LinearLayout.LayoutParams(-1, dp(12)).apply { topMargin = dp(6) }
+                layoutParams = LinearLayout.LayoutParams(-1, dp(10)).apply { topMargin = dp(8) }
             }
             addView(ramVal)
             addView(ramBar)
@@ -438,136 +451,100 @@ class MainActivity : Activity() {
         metricsRow.addView(ramCard)
         page.addView(metricsRow)
 
-        // Status Console
-        page.addView(card().apply {
-            addView(text("LIVE STATUS", 11f, muted, true))
-            spinner = ProgressBar(this@MainActivity).apply {
-                visibility = View.GONE
-                layoutParams = LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(6) }
+        page.addView(sectionLabel("Quick Actions"))
+        page.addView(groupCard().apply {
+            settingRow("Trim Background RAM", "Close idle apps to stop lag") { trimRam() }
+            settingRow("Heaviest Apps & Cache", "Inspect top 15 apps with icons") { showHeavyApps() }
+            settingRow("Clear System App Caches", "Open Android cache cleaner", showDivider = false) {
+                if (storageOk()) startActivity(Intent(StorageManager.ACTION_CLEAR_APP_CACHE))
             }
-            out = text("Tap the battery bar for voltage info, or run Deep Boost.", 14f, ink).apply {
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) }
-            }
-            addView(spinner)
-            addView(out)
         })
 
-        // Speed & Cache Cleaner
-        page.addView(card().apply {
-            addView(text("Speed & Auto Cache Cleaner", 17f, ink, true))
-            addView(text("Clear app caches automatically and free up RAM.", 13f, muted))
-            actionButton("Auto Clear All App Caches") { autoCleanAllCaches() }
-            actionButton("Heaviest Apps (Tap to Auto-Clear Cache)") { showHeavyApps() }
-            actionButton("Trim Background RAM") { trimRam() }
+        return ScrollView(this).apply { addView(page) }
+    }
+
+    private fun buildCleanupTab(): ScrollView {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(20))
+        }
+
+        page.addView(sectionLabel("Storage Analysis"))
+        page.addView(groupCard().apply {
+            settingRow("Storage Breakdown", "See space used by videos, photos, and docs") {
+                if (storageOk()) storageBreakdown()
+            }
+            settingRow("Find Duplicate Files", "Keep oldest copy, remove extras", showDivider = false) {
+                if (storageOk()) findDuplicates()
+            }
         })
 
-        // Storage Cleanup
-        page.addView(card().apply {
-            addView(text("Storage Cleanup", 17f, ink, true))
-            addView(text("See what uses space and remove clutter safely.", 13f, muted))
-            actionButton("Storage Breakdown") { if (storageOk()) storageBreakdown() }
-            actionButton("Find Duplicate Files") { if (storageOk()) findDuplicates() }
-            actionButton("Large Files (50 MB+)") {
+        page.addView(sectionLabel("Clutter & Large Files"))
+        page.addView(groupCard().apply {
+            settingRow("Large Files (50 MB+)", "Review and delete big files safely") {
                 if (storageOk()) pickFiles("Large files (50 MB+)") { it.length() > 50_000_000 }
             }
-            actionButton("Old Downloads (30+ days)") {
+            settingRow("Old Downloads (30+ days)", "Clean forgotten files in Downloads") {
                 if (storageOk()) pickDownloads()
             }
-            actionButton("Old APK Installers (30+ days)") {
+            settingRow("Old APK Installers (30+ days)", "Remove old installation files", showDivider = false) {
                 if (storageOk()) pickFiles("Old APK files") {
                     it.extension.lowercase() == "apk" && System.currentTimeMillis() - it.lastModified() > 30 * day
                 }
             }
         })
 
-        // Automation & Battery Saver
-        page.addView(card().apply {
-            addView(text("Automation & Battery Saver", 17f, ink, true))
-            addView(text("Auto clean while charging and limit background apps.", 13f, muted))
-            autoBtn = actionButton("Weekly Auto Clean") { toggleAuto() }
-            actionButton("Choose Apps to Limit (10 min)") { chooseLimited() }
-            limitBtn = actionButton("10 Min Background Limit: OFF") { toggleLimit() }
+        return ScrollView(this).apply { addView(page) }
+    }
+
+    private fun buildAppsTab(): ScrollView {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(20))
+        }
+
+        page.addView(sectionLabel("Automation & Battery Saver"))
+        page.addView(groupCard().apply {
+            autoSwitch = switchRow(
+                "Weekly Auto Clean",
+                "Deletes temp files automatically while charging"
+            ) { toggleAuto(it) }
+            settingRow("Choose Apps to Limit", "Pick apps to stop after 10 min in background") {
+                chooseLimited()
+            }
+            limitSwitch = switchRow(
+                "10 Min Background Limit",
+                "Requires device owner mode",
+                showDivider = false
+            ) { toggleLimit(it) }
         })
 
-        // Unused Apps & Safety
-        page.addView(card().apply {
-            addView(text("Unused Apps (90+ Days)", 17f, ink, true))
-            addView(text("Banking, UPI, and system apps stay protected.", 13f, muted))
-            actionButton("Always Keep List") { chooseProtected() }
-            actionButton("Remove Unused Apps") { removeUnused() }
-            actionButton("Show Removal Log") {
+        page.addView(sectionLabel("Unused Apps (90+ Days)"))
+        page.addView(groupCard().apply {
+            settingRow("Always Keep List", "Banking, UPI, and system apps stay safe") {
+                chooseProtected()
+            }
+            settingRow("Remove Unused Apps", "Find apps unused for 90+ days") {
+                removeUnused()
+            }
+            settingRow("Removal Log", "View history of removed apps") {
                 val f = File(filesDir, "removed.log")
                 out.text = if (f.exists()) f.readText() else "Nothing removed yet."
             }
-            actionButton("Turn Off Silent Removal", danger = true) { silentOff() }
+            settingRow(
+                "Turn Off Silent Removal",
+                "Clear device owner mode",
+                danger = true,
+                showDivider = false
+            ) { silentOff() }
         })
 
-        setContentView(ScrollView(this).apply {
-            setBackgroundColor(bgPage)
-            fitsSystemWindows = true
-            addView(page)
-        })
+        return ScrollView(this).apply { addView(page) }
     }
 
     override fun onResume() {
         super.onResume()
         refreshDashboard()
-    }
-
-    private fun ensureAccessibility(): Boolean {
-        if (CacheCleanerService.connected) return true
-        AlertDialog.Builder(this)
-            .setTitle("Enable Auto Cache Cleaner")
-            .setMessage("To clear caches automatically when you tap an app, turn on 'Safe Cleaner Pro' in Installed Apps under Accessibility settings.")
-            .setPositiveButton("Open Settings") { _, _ ->
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-        return false
-    }
-
-    private fun startAutoCacheClean(packages: List<String>) {
-        if (packages.isEmpty()) {
-            out.text = "No apps with cache found."
-            return
-        }
-        if (!ensureAccessibility()) return
-        CacheCleanerService.queue.clear()
-        CacheCleanerService.queue.addAll(packages)
-        CacheCleanerService.cleanedCount = 0
-        CacheCleanerService.active = true
-        val first = CacheCleanerService.queue.poll() ?: return
-        out.text = "Auto-cleaning cache for ${packages.size} app(s)..."
-        startActivity(
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$first"))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
-    }
-
-    private fun autoCleanAllCaches() {
-        if (!usageOk()) return
-        if (!ensureAccessibility()) return
-        busy(true, "Finding apps with cache...")
-        thread {
-            val ssm = getSystemService(StorageStatsManager::class.java)
-            val user = Process.myUserHandle()
-            val pkgs = userApps().mapNotNull { app ->
-                runCatching {
-                    val stats = ssm.queryStatsForPackage(StorageManager.UUID_DEFAULT, app.packageName, user)
-                    if (stats.cacheBytes > 1_000_000L) app.packageName to stats.cacheBytes else null
-                }.getOrNull()
-            }.sortedByDescending { it.second }.map { it.first }
-
-            runOnUiThread {
-                busy(false)
-                if (pkgs.isEmpty()) {
-                    out.text = "All app caches are already under 1 MB."
-                } else {
-                    startAutoCacheClean(pkgs)
-                }
-            }
-        }
     }
 
     private fun refreshDashboard() {
@@ -609,9 +586,8 @@ class MainActivity : Activity() {
             else -> "High load detected, run Deep Boost"
         }
 
-        val autoOn = getSystemService(JobScheduler::class.java).getPendingJob(1) != null
-        autoBtn.text = if (autoOn) "Weekly Auto Clean: ON" else "Weekly Auto Clean: OFF"
-        limitBtn.text = if (Limiter.running) "10 Min Background Limit: ON" else "10 Min Background Limit: OFF"
+        autoSwitch.isChecked = getSystemService(JobScheduler::class.java).getPendingJob(1) != null
+        limitSwitch.isChecked = Limiter.running
     }
 
     private fun showBatteryDetails() {
@@ -621,13 +597,12 @@ class MainActivity : Activity() {
         val volt = (battery?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0) ?: 0) / 1000.0
         val mem = ActivityManager.MemoryInfo()
         getSystemService(ActivityManager::class.java).getMemoryInfo(mem)
-        out.text = "Battery: $level% at $temp °C (${"%.2f".format(volt)} V)\n" +
-            "Free RAM: ${mem.availMem / 1_000_000} MB of ${mem.totalMem / 1_000_000} MB"
+        out.text = "Battery: $level% at $temp °C (${"%.2f".format(volt)} V)  |  RAM: ${mem.availMem / 1_000_000}/${mem.totalMem / 1_000_000} MB"
     }
 
     private fun busy(on: Boolean, message: String? = null) {
         spinner.visibility = if (on) View.VISIBLE else View.GONE
-        buttons.forEach { it.isEnabled = !on; it.alpha = if (on) 0.5f else 1f }
+        interactiveViews.forEach { it.isEnabled = !on; it.alpha = if (on) 0.5f else 1f }
         if (message != null) out.text = message
         if (!on) refreshDashboard()
     }
@@ -652,10 +627,7 @@ class MainActivity : Activity() {
             runOnUiThread {
                 busy(
                     false,
-                    "Deep Boost complete.\n" +
-                        "Temp files removed: $tempCount (${bytes / 1024} KB)\n" +
-                        "Empty folders removed: $emptyRemoved\n" +
-                        "Background apps trimmed: $trimmed"
+                    "Boost done: $tempCount temp (${bytes / 1024} KB), $emptyRemoved empty folders, $trimmed apps trimmed."
                 )
             }
         }
@@ -701,20 +673,53 @@ class MainActivity : Activity() {
                     val total = stats.appBytes + stats.dataBytes
                     Triple(app, total, stats.cacheBytes)
                 }.getOrNull()
-            }.sortedByDescending { it.third }.take(20)
+            }.sortedByDescending { it.second }.take(15)
 
             runOnUiThread {
-                busy(false, if (list.isEmpty()) "Could not read app sizes." else "Top ${list.size} apps sorted by cache.")
+                busy(false, if (list.isEmpty()) "Could not read app sizes." else "Showing top ${list.size} heaviest apps.")
                 if (list.isEmpty()) return@runOnUiThread
-                val labels = list.map { (app, total, cache) ->
-                    "${label(app)}  (cache ${cache / 1_000_000} MB, total ${total / 1_000_000} MB)"
-                }.toTypedArray()
-                AlertDialog.Builder(this)
-                    .setTitle("Tap an app to auto-clear its cache")
-                    .setItems(labels) { _, i ->
-                        startAutoCacheClean(listOf(list[i].first.packageName))
+
+                val container = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                }
+                val dialog = AlertDialog.Builder(this)
+                    .setTitle("Heaviest Apps")
+                    .setView(ScrollView(this).apply { addView(container) })
+                    .setNegativeButton("Close", null)
+                    .create()
+
+                list.forEachIndexed { idx, (app, total, cache) ->
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(10), dp(10), dp(10), dp(10))
+                        setOnClickListener {
+                            dialog.dismiss()
+                            startActivity(
+                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${app.packageName}"))
+                            )
+                        }
                     }
-                    .setNegativeButton("Close", null).show()
+                    val icon = ImageView(this).apply {
+                        setImageDrawable(app.loadIcon(packageManager))
+                        layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply { rightMargin = dp(12) }
+                    }
+                    val info = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                    }
+                    info.addView(text(label(app), 15f, ink, true))
+                    val cacheMb = cache / 1_000_000
+                    val subColor = if (cacheMb >= 50) amber else muted
+                    info.addView(text("${total / 1_000_000} MB total  •  Cache $cacheMb MB", 12f, subColor))
+                    row.addView(icon)
+                    row.addView(info)
+                    row.addView(text("›", 20f, muted))
+                    container.addView(row)
+                    if (idx < list.lastIndex) addDivider(container)
+                }
+                dialog.show()
             }
         }
     }
@@ -746,16 +751,19 @@ class MainActivity : Activity() {
             }
             val mb = 1_000_000L
             runOnUiThread {
-                busy(
-                    false,
-                    "Storage Breakdown:\n" +
+                busy(false, "Storage breakdown ready.")
+                AlertDialog.Builder(this)
+                    .setTitle("Storage Breakdown")
+                    .setMessage(
                         "Videos: ${videos / mb} MB\n" +
-                        "Images: ${images / mb} MB\n" +
-                        "Audio: ${audio / mb} MB\n" +
-                        "Docs & Zips: ${docs / mb} MB\n" +
-                        "APKs: ${apks / mb} MB\n" +
-                        "Other: ${other / mb} MB"
-                )
+                            "Images: ${images / mb} MB\n" +
+                            "Audio: ${audio / mb} MB\n" +
+                            "Docs & Zips: ${docs / mb} MB\n" +
+                            "APKs: ${apks / mb} MB\n" +
+                            "Other: ${other / mb} MB"
+                    )
+                    .setPositiveButton("OK", null)
+                    .show()
             }
         }
     }
@@ -826,9 +834,9 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun toggleAuto() {
+    private fun toggleAuto(enable: Boolean) {
         val jobs = getSystemService(JobScheduler::class.java)
-        if (jobs.getPendingJob(1) != null) {
+        if (!enable) {
             jobs.cancel(1)
             out.text = "Weekly auto clean is off."
         } else if (storageOk()) {
@@ -841,8 +849,8 @@ class MainActivity : Activity() {
         refreshDashboard()
     }
 
-    private fun toggleLimit() {
-        if (Limiter.running) {
+    private fun toggleLimit(enable: Boolean) {
+        if (!enable) {
             stopService(Intent(this, Limiter::class.java))
             out.text = "Background limit is off."
             refreshDashboard()
@@ -850,9 +858,13 @@ class MainActivity : Activity() {
         }
         if (!getSystemService(DevicePolicyManager::class.java).isDeviceOwnerApp(packageName)) {
             out.text = "This needs device owner mode (the adb command)."
+            limitSwitch.isChecked = false
             return
         }
-        if (!usageOk()) return
+        if (!usageOk()) {
+            limitSwitch.isChecked = false
+            return
+        }
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
         startForegroundService(Intent(this, Limiter::class.java))
         out.text = "Background limit is on."
@@ -945,11 +957,10 @@ class MainActivity : Activity() {
             out.text = "No duplicate files found."
             return
         }
-        out.text = extra.joinToString("\n") { it.path }
         val mb = extra.sumOf { it.length() } / 1_000_000
         AlertDialog.Builder(this)
             .setTitle("Delete ${extra.size} duplicates ($mb MB)?")
-            .setMessage("The oldest copy of each file stays. The full list is on the main screen.")
+            .setMessage("The oldest copy of each file stays.\n\n" + extra.take(15).joinToString("\n") { it.name })
             .setPositiveButton("Delete") { _, _ ->
                 busy(true, "Deleting...")
                 thread {
@@ -1029,7 +1040,6 @@ class MainActivity : Activity() {
             out.text = "No unused apps found."
             return
         }
-        out.text = targets.joinToString("\n") { label(it) }
         AlertDialog.Builder(this)
             .setTitle("Remove ${targets.size} unused apps?")
             .setMessage(
