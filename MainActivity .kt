@@ -475,9 +475,17 @@ class MainActivity : Activity() {
                 (lastUsed[it.packageName] ?: 0L) < cutoff && !isProtected(it)
         }
         val owner = getSystemService(DevicePolicyManager::class.java).isDeviceOwnerApp(packageName)
-        out.text = if (targets.isEmpty()) "No unused apps found."
-            else (if (owner) "Removing silently:\n" else "Android will ask you to confirm each one:\n") +
-                targets.joinToString("\n") { label(it) }
+        if (targets.isEmpty()) { out.text = "No unused apps found."; return }
+        out.text = targets.joinToString("\n") { label(it) }
+        AlertDialog.Builder(this)
+            .setTitle("Remove ${targets.size} unused apps?")
+            .setMessage((if (owner) "They will be removed silently, along with their data.\n\n"
+                else "Android will ask you to confirm each one.\n\n") + targets.joinToString("\n") { label(it) })
+            .setPositiveButton("Remove") { _, _ -> uninstall(targets) }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun uninstall(targets: List<ApplicationInfo>) {
         targets.forEach {
             val intent = Intent(this, UninstallReceiver::class.java).putExtra("pkg", it.packageName)
             val pending = PendingIntent.getBroadcast(this, it.packageName.hashCode(), intent,
