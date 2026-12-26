@@ -16,6 +16,7 @@ import android.content.pm.PackageInstaller
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.net.Uri
@@ -29,6 +30,7 @@ import android.widget.*
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
@@ -57,7 +59,9 @@ class UninstallReceiver : BroadcastReceiver() {
         } else {
             val result = if (status == PackageInstaller.STATUS_SUCCESS) "Removed" else "Failed to remove"
             val line = "$result: ${i.getStringExtra("pkg")}"
-            File(c.filesDir, "removed.log").appendText("${java.util.Date()}  $line\n")
+            thread {
+                File(c.filesDir, "removed.log").appendText("${java.util.Date()}  $line\n")
+            }
             Toast.makeText(c, line, Toast.LENGTH_SHORT).show()
         }
     }
@@ -68,7 +72,9 @@ object RecycleBin {
 
     data class Entry(val id: String, val originalPath: String, val deletedAt: Long, val size: Long)
 
-    private fun binDir(c: Context): File = File(c.getExternalFilesDir(null) ?: c.filesDir, "recycle_bin").apply { mkdirs() }
+    private fun binDir(c: Context): File =
+        File(c.getExternalFilesDir(null) ?: c.filesDir, "recycle_bin").apply { mkdirs() }
+
     private fun indexFile(c: Context): File = File(binDir(c), "index.tsv")
 
     @Synchronized
@@ -179,6 +185,7 @@ class Limiter : Service() {
         var running = false
     }
 
+    private val bg = Executors.newSingleThreadExecutor()
     private val handler = Handler(Looper.getMainLooper())
     private val left = mutableMapOf<String, Long>()
     private val activeForeground = mutableSetOf<String>()
@@ -186,27 +193,27 @@ class Limiter : Service() {
 
     private val tick = object : Runnable {
         override fun run() {
-            val now = System.currentTimeMillis()
-            val events = getSystemService(UsageStatsManager::class.java).queryEvents(checked, now)
-            val e = UsageEvents.Event()
-            while (events.getNextEvent(e)) {
-                when (e.eventType) {
-                    UsageEvents.Event.ACTIVITY_RESUMED -> left.remove(e.packageName)
-                    UsageEvents.Event.ACTIVITY_PAUSED -> left[e.packageName] = e.timeStamp
-                    UsageEvents.Event.FOREGROUND_SERVICE_START -> activeForeground.add(e.packageName)
-                    UsageEvents.Event.FOREGROUND_SERVICE_STOP -> activeForeground.remove(e.packageName)
+            bg.execute {
+                val now = System.currentTimeMillis()
+                val events = getSystemService(UsageStatsManager::class.java).queryEvents(checked, now)
+                val e = UsageEvents.Event()
+                while (events.getNextEvent(e)) {
+                    when (e.eventType) {
+                        UsageEvents.Event.ACTIVITY_RESUMED -> left.remove(e.packageName)
+                        UsageEvents.Event.ACTIVITY_PAUSED -> left[e.packageName] = e.timeStamp
+                        UsageEvents.Event.FOREGROUND_SERVICE_START -> activeForeground.add(e.packageName)
+                        UsageEvents.Event.FOREGROUND_SERVICE_STOP -> activeForeground.remove(e.packageName)
+                    }
                 }
-            }
-            checked = now
-            val audioActive = getSystemService(AudioManager::class.java).isMusicActive
-            val prefs = getSharedPreferences("cleaner", MODE_PRIVATE)
-            val chosen = prefs.getStringSet("limit", emptySet())!! - prefs.getStringSet("keep", emptySet())!!
-            left.filter { it.key in chosen && now - it.value >= 600_000L }.keys.toList().forEach { pkg ->
-                if (pkg in activeForeground || audioActive) {
-                    return@forEach
+                checked = now
+                val audioActive = getSystemService(AudioManager::class.java).isMusicActive
+                val prefs = getSharedPreferences("cleaner", MODE_PRIVATE)
+                val chosen = prefs.getStringSet("limit", emptySet())!! - prefs.getStringSet("keep", emptySet())!!
+                left.filter { it.key in chosen && now - it.value >= 600_000L }.keys.toList().forEach { pkg ->
+                    if (pkg in activeForeground || audioActive) return@forEach
+                    restart(pkg)
+                    left.remove(pkg)
                 }
-                restart(pkg)
-                left.remove(pkg)
             }
             handler.postDelayed(this, 60_000L)
         }
@@ -242,7 +249,9 @@ class Limiter : Service() {
             return START_NOT_STICKY
         }
         running = true
-        getSharedPreferences("cleaner", MODE_PRIVATE).getString("hidden", null)?.let { restart(it) }
+        bg.execute {
+            getSharedPreferences("cleaner", MODE_PRIVATE).getString("hidden", null)?.let { restart(it) }
+        }
         checked = System.currentTimeMillis() - 600_000L
         handler.removeCallbacks(tick)
         handler.post(tick)
@@ -252,6 +261,7 @@ class Limiter : Service() {
     override fun onDestroy() {
         running = false
         handler.removeCallbacks(tick)
+        bg.shutdown()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -275,6 +285,9 @@ class MainActivity : Activity() {
     private lateinit var tabCleanup: ScrollView
     private lateinit var tabApps: ScrollView
     private val navButtons = mutableListOf<TextView>()
+
+    private val io = Executors.newFixedThreadPool(2)
+    private val estimating = AtomicBoolean(false)
 
     private val prefs by lazy { getSharedPreferences("cleaner", MODE_PRIVATE) }
     private val day = 86_400_000L
@@ -460,7 +473,12 @@ class MainActivity : Activity() {
 
         setContentView(root)
         selectTab(0)
-        thread { RecycleBin.purgeExpired(this) }
+        io.execute { RecycleBin.purgeExpired(this) }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        io.shutdown()
     }
 
     private fun selectTab(index: Int) {
@@ -502,7 +520,7 @@ class MainActivity : Activity() {
             topRow.addView(scoreText)
             addView(topRow)
 
-            reclaimText = text("Scanning reclaimable space...", 14f, Color.rgb(147, 197, 253), true).apply {
+            reclaimText = text("Checking reclaimable space...", 14f, Color.rgb(147, 197, 253), true).apply {
                 layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
             }
             addView(reclaimText)
@@ -530,7 +548,6 @@ class MainActivity : Activity() {
             addView(cleanBtn)
         })
 
-        // Storage & Thermal Side by Side (No RAM penalty)
         val metricsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
@@ -647,8 +664,11 @@ class MainActivity : Activity() {
                 removeUnused()
             }
             settingRow("Removal Log", "View history of removed apps") {
-                val f = File(filesDir, "removed.log")
-                out.text = if (f.exists()) f.readText() else "Nothing removed yet."
+                io.execute {
+                    val f = File(filesDir, "removed.log")
+                    val txt = if (f.exists()) f.readText() else "Nothing removed yet."
+                    runOnUiThread { out.text = txt }
+                }
             }
             settingRow(
                 "Turn Off Silent Removal",
@@ -692,7 +712,6 @@ class MainActivity : Activity() {
         tempBar.progressTintList = ColorStateList.valueOf(if (temp >= 41.0) red else if (temp >= 37.5) amber else green)
         batteryPill.text = "Battery: $level%  |  $temp °C ($tempNote)" + if (charging) "  |  Charging" else ""
 
-        // Health score weighs storage and temperature (not RAM)
         var score = 100
         if (usedStoragePct > 92) score -= 35
         else if (usedStoragePct > 85) score -= 20
@@ -718,20 +737,25 @@ class MainActivity : Activity() {
             reclaimText.text = "Grant storage access to see reclaimable space"
             return
         }
-        thread {
-            val now = System.currentTimeMillis()
-            val safeTemp = setOf("tmp", "temp")
-            var bytes = RecycleBin.list(this).sumOf { it.size }
-            files().forEach { f ->
-                val ext = f.extension.lowercase()
-                val age = now - f.lastModified()
-                if (ext in safeTemp && age > day) bytes += f.length()
-                else if (ext == "apk" && age > 30 * day) bytes += f.length()
-            }
-            screenshotFiles(60).forEach { bytes += it.length() }
-            val label = formatSize(bytes)
-            runOnUiThread {
-                reclaimText.text = if (bytes > 1_000_000) "You can free ~$label" else "Storage is clean (~$label reclaimable)"
+        if (!estimating.compareAndSet(false, true)) return
+        io.execute {
+            try {
+                val now = System.currentTimeMillis()
+                val safeTemp = setOf("tmp", "temp")
+                var bytes = RecycleBin.list(this).sumOf { it.size }
+                files().forEach { f ->
+                    val ext = f.extension.lowercase()
+                    val age = now - f.lastModified()
+                    if (ext in safeTemp && age > day) bytes += f.length()
+                    else if (ext == "apk" && age > 30 * day) bytes += f.length()
+                }
+                screenshotFiles(60).forEach { bytes += it.length() }
+                val label = formatSize(bytes)
+                runOnUiThread {
+                    reclaimText.text = if (bytes > 1_000_000) "You can free ~$label" else "Storage is clean (~$label reclaimable)"
+                }
+            } finally {
+                estimating.set(false)
             }
         }
     }
@@ -764,9 +788,17 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun moveBatchToBin(filesToMove: List<File>, labelWord: String) {
+        busy(true, "Moving to Recycle Bin...")
+        io.execute {
+            val n = filesToMove.count { RecycleBin.moveToBin(this, it) }
+            runOnUiThread { busy(false, "Moved $n $labelWord to Recycle Bin.") }
+        }
+    }
+
     private fun reviewTempFiles() {
         busy(true, "Scanning .tmp and .temp files...")
-        thread {
+        io.execute {
             val safeTypes = setOf("tmp", "temp")
             val found = files()
                 .filter { it.extension.lowercase() in safeTypes && System.currentTimeMillis() - it.lastModified() > day }
@@ -784,10 +816,8 @@ class MainActivity : Activity() {
                         ticked
                     ) { _, i, v -> ticked[i] = v }
                     .setPositiveButton("Move to Bin") { _, _ ->
-                        val n = found.filterIndexed { i, f -> ticked[i] && RecycleBin.moveToBin(this, f) }.size
-                        out.text = "Moved $n temp files to Recycle Bin."
-                        refreshDashboard()
-                        estimateReclaimable()
+                        val selected = found.filterIndexed { i, _ -> ticked[i] }
+                        moveBatchToBin(selected, "temp files")
                     }
                     .setNegativeButton("Cancel", null).show()
             }
@@ -795,34 +825,44 @@ class MainActivity : Activity() {
     }
 
     private fun openRecycleBin() {
-        val entries = RecycleBin.list(this)
-        if (entries.isEmpty()) {
-            out.text = "Recycle Bin is empty."
-            return
-        }
-        val ticked = BooleanArray(entries.size)
-        val items = entries.map { e ->
-            val name = File(e.originalPath).name
-            val daysLeft = (7 - (System.currentTimeMillis() - e.deletedAt) / day).coerceIn(1, 7)
-            "$name (${formatSize(e.size)}, ${daysLeft}d left)"
-        }.toTypedArray()
+        busy(true, "Opening Recycle Bin...")
+        io.execute {
+            val entries = RecycleBin.list(this)
+            runOnUiThread {
+                busy(false)
+                if (entries.isEmpty()) {
+                    out.text = "Recycle Bin is empty."
+                    return@runOnUiThread
+                }
+                val ticked = BooleanArray(entries.size)
+                val items = entries.map { e ->
+                    val name = File(e.originalPath).name
+                    val daysLeft = (7 - (System.currentTimeMillis() - e.deletedAt) / day).coerceIn(1, 7)
+                    "$name (${formatSize(e.size)}, ${daysLeft}d left)"
+                }.toTypedArray()
 
-        AlertDialog.Builder(this)
-            .setTitle("Recycle Bin (${entries.size} files)")
-            .setMultiChoiceItems(items, ticked) { _, i, v -> ticked[i] = v }
-            .setPositiveButton("Restore ticked") { _, _ ->
-                val n = entries.filterIndexed { i, e -> ticked[i] && RecycleBin.restore(this, e) }.size
-                out.text = "Restored $n files."
-                refreshDashboard()
-                estimateReclaimable()
+                AlertDialog.Builder(this)
+                    .setTitle("Recycle Bin (${entries.size} files)")
+                    .setMultiChoiceItems(items, ticked) { _, i, v -> ticked[i] = v }
+                    .setPositiveButton("Restore ticked") { _, _ ->
+                        val selected = entries.filterIndexed { i, _ -> ticked[i] }
+                        busy(true, "Restoring files...")
+                        io.execute {
+                            val n = selected.count { RecycleBin.restore(this, it) }
+                            runOnUiThread { busy(false, "Restored $n files.") }
+                        }
+                    }
+                    .setNeutralButton("Delete forever") { _, _ ->
+                        val selected = entries.filterIndexed { i, _ -> ticked[i] }
+                        busy(true, "Deleting permanently...")
+                        io.execute {
+                            val n = selected.count { RecycleBin.deletePermanently(this, it) }
+                            runOnUiThread { busy(false, "Permanently deleted $n files.") }
+                        }
+                    }
+                    .setNegativeButton("Close", null).show()
             }
-            .setNeutralButton("Delete forever") { _, _ ->
-                val n = entries.filterIndexed { i, e -> ticked[i] && RecycleBin.deletePermanently(this, e) }.size
-                out.text = "Permanently deleted $n files."
-                refreshDashboard()
-                estimateReclaimable()
-            }
-            .setNegativeButton("Close", null).show()
+        }
     }
 
     private fun screenshotFiles(olderThanDays: Int): List<File> {
@@ -839,7 +879,7 @@ class MainActivity : Activity() {
 
     private fun pickOldScreenshots() {
         busy(true, "Scanning screenshots older than 60 days...")
-        thread {
+        io.execute {
             val found = screenshotFiles(60)
             runOnUiThread {
                 busy(false, if (found.isEmpty()) "No old screenshots found." else "Found ${found.size} old screenshots.")
@@ -852,29 +892,35 @@ class MainActivity : Activity() {
                         ticked
                     ) { _, i, v -> ticked[i] = v }
                     .setPositiveButton("Move to Bin") { _, _ ->
-                        val n = found.filterIndexed { i, f -> ticked[i] && RecycleBin.moveToBin(this, f) }.size
-                        out.text = "Moved $n screenshots to Recycle Bin."
-                        refreshDashboard()
-                        estimateReclaimable()
+                        moveBatchToBin(found.filterIndexed { i, _ -> ticked[i] }, "screenshots")
                     }
                     .setNegativeButton("Cancel", null).show()
             }
         }
     }
 
+    private data class HeavyAppItem(
+        val pkg: String,
+        val name: String,
+        val icon: Drawable,
+        val total: Long,
+        val cache: Long
+    )
+
     private fun showHeavyApps() {
         if (!usageOk()) return
         busy(true, "Calculating app sizes...")
-        thread {
+        io.execute {
             val ssm = getSystemService(StorageStatsManager::class.java)
             val user = Process.myUserHandle()
             val list = userApps().mapNotNull { app ->
                 runCatching {
                     val stats = ssm.queryStatsForPackage(StorageManager.UUID_DEFAULT, app.packageName, user)
-                    val total = stats.appBytes + stats.dataBytes
-                    Triple(app, total, stats.cacheBytes)
+                    Triple(app, stats.appBytes + stats.dataBytes, stats.cacheBytes)
                 }.getOrNull()
-            }.sortedByDescending { it.second }.take(15)
+            }.sortedByDescending { it.second }.take(15).map { (app, total, cache) ->
+                HeavyAppItem(app.packageName, label(app), app.loadIcon(packageManager), total, cache)
+            }
 
             runOnUiThread {
                 busy(false, if (list.isEmpty()) "Could not read app sizes." else "Showing top ${list.size} heaviest apps.")
@@ -890,7 +936,7 @@ class MainActivity : Activity() {
                     .setNegativeButton("Close", null)
                     .create()
 
-                list.forEachIndexed { idx, (app, total, cache) ->
+                list.forEachIndexed { idx, item ->
                     val row = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
@@ -898,22 +944,22 @@ class MainActivity : Activity() {
                         setOnClickListener {
                             dialog.dismiss()
                             startActivity(
-                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${app.packageName}"))
+                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${item.pkg}"))
                             )
                         }
                     }
                     val icon = ImageView(this).apply {
-                        setImageDrawable(app.loadIcon(packageManager))
+                        setImageDrawable(item.icon)
                         layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply { rightMargin = dp(12) }
                     }
                     val info = LinearLayout(this).apply {
                         orientation = LinearLayout.VERTICAL
                         layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
                     }
-                    info.addView(text(label(app), 15f, ink, true))
-                    val cacheMb = cache / 1_000_000
+                    info.addView(text(item.name, 15f, ink, true))
+                    val cacheMb = item.cache / 1_000_000
                     val subColor = if (cacheMb >= 50) amber else muted
-                    info.addView(text("${total / 1_000_000} MB total  •  Cache $cacheMb MB", 12f, subColor))
+                    info.addView(text("${item.total / 1_000_000} MB total  •  Cache $cacheMb MB", 12f, subColor))
                     row.addView(icon)
                     row.addView(info)
                     row.addView(text("›", 20f, muted))
@@ -927,7 +973,7 @@ class MainActivity : Activity() {
 
     private fun storageBreakdown() {
         busy(true, "Analyzing storage categories...")
-        thread {
+        io.execute {
             var videos = 0L
             var images = 0L
             var audio = 0L
@@ -971,7 +1017,7 @@ class MainActivity : Activity() {
     private fun pickDownloads() {
         val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
         busy(true, "Scanning Downloads folder...")
-        thread {
+        io.execute {
             val cutoff = System.currentTimeMillis() - 30 * day
             val found = dlDir.walkTopDown()
                 .filter { it.isFile && it.lastModified() < cutoff }
@@ -989,10 +1035,7 @@ class MainActivity : Activity() {
                         ticked
                     ) { _, i, v -> ticked[i] = v }
                     .setPositiveButton("Move to Bin") { _, _ ->
-                        val n = found.filterIndexed { i, f -> ticked[i] && RecycleBin.moveToBin(this, f) }.size
-                        out.text = "Moved $n old downloads to Recycle Bin."
-                        refreshDashboard()
-                        estimateReclaimable()
+                        moveBatchToBin(found.filterIndexed { i, _ -> ticked[i] }, "downloads")
                     }
                     .setNegativeButton("Cancel", null).show()
             }
@@ -1001,7 +1044,7 @@ class MainActivity : Activity() {
 
     private fun pickFiles(title: String, match: (File) -> Boolean) {
         busy(true, "Searching...")
-        thread {
+        io.execute {
             val found = files().filter(match).sortedByDescending { it.length() }.take(100).toList()
             runOnUiThread {
                 busy(false, if (found.isEmpty()) "Nothing found." else "Found ${found.size} files.")
@@ -1013,10 +1056,7 @@ class MainActivity : Activity() {
                         ticked
                     ) { _, i, v -> ticked[i] = v }
                     .setPositiveButton("Move to Bin") { _, _ ->
-                        val n = found.filterIndexed { i, f -> ticked[i] && RecycleBin.moveToBin(this, f) }.size
-                        out.text = "Moved $n files to Recycle Bin."
-                        refreshDashboard()
-                        estimateReclaimable()
+                        moveBatchToBin(found.filterIndexed { i, _ -> ticked[i] }, "files")
                     }
                     .setNegativeButton("Cancel", null).show()
             }
@@ -1068,18 +1108,30 @@ class MainActivity : Activity() {
     }
 
     private fun chooseLimited() {
-        val apps = userApps().filter { !isProtected(it) }.sortedBy { label(it).lowercase() }
-        val saved = prefs.getStringSet("limit", emptySet())!!
-        val ticked = apps.map { it.packageName in saved }.toBooleanArray()
-        AlertDialog.Builder(this)
-            .setTitle("Tick apps to stop after 10 minutes")
-            .setMultiChoiceItems(apps.map { label(it) }.toTypedArray(), ticked) { _, i, v -> ticked[i] = v }
-            .setPositiveButton("Save") { _, _ ->
-                val chosen = apps.filterIndexed { i, _ -> ticked[i] }.map { it.packageName }.toSet()
-                prefs.edit().putStringSet("limit", chosen).apply()
-                out.text = "Saved ${chosen.size} apps to the 10 minute limit list."
+        busy(true, "Loading apps...")
+        io.execute {
+            val protectedSet = autoProtectedPackages() + prefs.getStringSet("keep", emptySet())!!
+            val apps = userApps()
+                .filter { it.packageName !in protectedSet }
+                .map { it.packageName to label(it) }
+                .sortedBy { it.second.lowercase() }
+            val saved = prefs.getStringSet("limit", emptySet())!!
+            val ticked = apps.map { it.first in saved }.toBooleanArray()
+            val names = apps.map { it.second }.toTypedArray()
+
+            runOnUiThread {
+                busy(false)
+                AlertDialog.Builder(this)
+                    .setTitle("Tick apps to stop after 10 minutes")
+                    .setMultiChoiceItems(names, ticked) { _, i, v -> ticked[i] = v }
+                    .setPositiveButton("Save") { _, _ ->
+                        val chosen = apps.filterIndexed { i, _ -> ticked[i] }.map { it.first }.toSet()
+                        prefs.edit().putStringSet("limit", chosen).apply()
+                        out.text = "Saved ${chosen.size} apps to the 10 minute limit list."
+                    }
+                    .setNegativeButton("Cancel", null).show()
             }
-            .setNegativeButton("Cancel", null).show()
+        }
     }
 
     private fun silentOff() {
@@ -1125,7 +1177,7 @@ class MainActivity : Activity() {
 
     private fun findDuplicates() {
         busy(true, "Scanning for duplicate files...")
-        thread {
+        io.execute {
             val all = files().filter { it.length() > 0 }.toList()
             val pool = Executors.newFixedThreadPool(4)
             val done = AtomicInteger()
@@ -1154,9 +1206,11 @@ class MainActivity : Activity() {
             return
         }
         val items = mutableListOf<Pair<File, Boolean>>()
-        groups.forEach { group ->
+        for (group in groups) {
             val sorted = group.sortedBy { it.lastModified() }
-            sorted.forEachIndexed { idx, file -> items.add(file to (idx > 0)) }
+            sorted.forEachIndexed { idx, file ->
+                if (items.size < 150) items.add(file to (idx > 0))
+            }
         }
         val labels = items.map { (f, isDup) ->
             val tag = if (isDup) "[Duplicate]" else "[Keep oldest]"
@@ -1168,11 +1222,7 @@ class MainActivity : Activity() {
             .setTitle("Select duplicates to move to Bin")
             .setMultiChoiceItems(labels, ticked) { _, i, v -> ticked[i] = v }
             .setPositiveButton("Move ticked to Bin") { _, _ ->
-                busy(true, "Moving to Recycle Bin...")
-                thread {
-                    val n = items.filterIndexed { i, p -> ticked[i] && RecycleBin.moveToBin(this, p.first) }.size
-                    runOnUiThread { busy(false, "Moved $n duplicate files to Recycle Bin.") }
-                }
+                moveBatchToBin(items.filterIndexed { i, _ -> ticked[i] }.map { it.first }, "duplicate files")
             }
             .setNegativeButton("Cancel", null).show()
     }
@@ -1184,52 +1234,60 @@ class MainActivity : Activity() {
 
     private fun label(a: ApplicationInfo) = a.loadLabel(packageManager).toString()
 
-    private fun isAutoProtected(a: ApplicationInfo): Boolean {
-        val id = "${a.packageName} ${label(a)}".lowercase()
-        val keyboards = getSystemService(InputMethodManager::class.java).enabledInputMethodList.map { it.packageName }
-        val admins = getSystemService(DevicePolicyManager::class.java).activeAdmins?.map { it.packageName }.orEmpty()
+    // Cached system lookups so we never query Binder inside a loop
+    private fun autoProtectedPackages(): Set<String> {
+        val result = mutableSetOf<String>()
+        getSystemService(InputMethodManager::class.java).enabledInputMethodList.forEach { result.add(it.packageName) }
+        getSystemService(DevicePolicyManager::class.java).activeAdmins?.forEach { result.add(it.packageName) }
         val services = listOf("enabled_accessibility_services", "enabled_notification_listeners")
             .joinToString { Settings.Secure.getString(contentResolver, it) ?: "" }
-        val home = packageManager.resolveActivity(
+        packageManager.resolveActivity(
             Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0
-        )?.activityInfo?.packageName
-        return financeWords.any { it in id } ||
-            a.packageName in keyboards || a.packageName in admins ||
-            a.packageName in services || a.packageName == home
-    }
+        )?.activityInfo?.packageName?.let { result.add(it) }
 
-    private fun isProtected(a: ApplicationInfo): Boolean {
-        return isAutoProtected(a) || a.packageName in prefs.getStringSet("keep", emptySet())!!
+        userApps().forEach { app ->
+            val id = "${app.packageName} ${label(app)}".lowercase()
+            if (financeWords.any { it in id } || app.packageName in services) {
+                result.add(app.packageName)
+            }
+        }
+        return result
     }
 
     private fun chooseProtected() {
-        val apps = userApps().sortedBy { label(it).lowercase() }
-        val manualKeep = prefs.getStringSet("keep", emptySet())!!
-        val autoFlags = apps.map { isAutoProtected(it) }
-        val checked = apps.mapIndexed { i, app -> autoFlags[i] || app.packageName in manualKeep }.toBooleanArray()
-        val labels = apps.mapIndexed { i, app ->
-            if (autoFlags[i]) "${label(app)}  [Locked]" else label(app)
-        }.toTypedArray()
+        busy(true, "Loading Always Keep list...")
+        io.execute {
+            val autoSet = autoProtectedPackages()
+            val manualKeep = prefs.getStringSet("keep", emptySet())!!
+            val apps = userApps()
+                .map { Triple(it.packageName, label(it), it.packageName in autoSet) }
+                .sortedBy { it.second.lowercase() }
+            val checked = apps.map { it.third || it.first in manualKeep }.toBooleanArray()
+            val labels = apps.map { if (it.third) "${it.second}  [Locked]" else it.second }.toTypedArray()
 
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Always Keep (Locked apps cannot be removed)")
-            .setMultiChoiceItems(labels, checked) { d, i, v ->
-                if (autoFlags[i] && !v) {
-                    checked[i] = true
-                    (d as AlertDialog).listView.setItemChecked(i, true)
-                    Toast.makeText(this, "Banking and system apps are locked for safety.", Toast.LENGTH_SHORT).show()
-                } else {
-                    checked[i] = v
-                }
+            runOnUiThread {
+                busy(false)
+                val dialog = AlertDialog.Builder(this)
+                    .setTitle("Always Keep (Locked apps cannot be removed)")
+                    .setMultiChoiceItems(labels, checked) { d, i, v ->
+                        if (apps[i].third && !v) {
+                            checked[i] = true
+                            (d as AlertDialog).listView.setItemChecked(i, true)
+                            Toast.makeText(this, "Banking and system apps are locked for safety.", Toast.LENGTH_SHORT).show()
+                        } else {
+                            checked[i] = v
+                        }
+                    }
+                    .setPositiveButton("Save") { _, _ ->
+                        val chosen = apps.filterIndexed { i, _ -> !apps[i].third && checked[i] }.map { it.first }.toSet()
+                        prefs.edit().putStringSet("keep", chosen).putBoolean("reviewed", true).apply()
+                        out.text = "Saved ${chosen.size} manual apps to Always Keep."
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .create()
+                dialog.show()
             }
-            .setPositiveButton("Save") { _, _ ->
-                val chosen = apps.filterIndexed { i, _ -> !autoFlags[i] && checked[i] }.map { it.packageName }.toSet()
-                prefs.edit().putStringSet("keep", chosen).putBoolean("reviewed", true).apply()
-                out.text = "Saved ${chosen.size} manual apps to Always Keep."
-            }
-            .setNegativeButton("Cancel", null)
-            .create()
-        dialog.show()
+        }
     }
 
     private fun usageOk(): Boolean {
@@ -1246,34 +1304,45 @@ class MainActivity : Activity() {
             chooseProtected()
             return
         }
-        val now = System.currentTimeMillis()
-        val cutoff = now - 90 * day
-        val usage = getSystemService(UsageStatsManager::class.java)
-        val stats = listOf(UsageStatsManager.INTERVAL_MONTHLY, UsageStatsManager.INTERVAL_YEARLY)
-            .flatMap { usage.queryUsageStats(it, now - 730 * day, now) }
-        if (stats.none { it.firstTimeStamp <= cutoff }) {
-            out.text = "Less than 90 days of usage history. Nothing removed."
-            return
+        busy(true, "Checking 90-day app usage...")
+        io.execute {
+            val now = System.currentTimeMillis()
+            val cutoff = now - 90 * day
+            val usage = getSystemService(UsageStatsManager::class.java)
+            val stats = listOf(UsageStatsManager.INTERVAL_MONTHLY, UsageStatsManager.INTERVAL_YEARLY)
+                .flatMap { usage.queryUsageStats(it, now - 730 * day, now) }
+
+            if (stats.none { it.firstTimeStamp <= cutoff }) {
+                runOnUiThread { busy(false, "Less than 90 days of usage history. Nothing removed.") }
+                return@execute
+            }
+
+            val lastUsed = stats.groupBy { it.packageName }.mapValues { e -> e.value.maxOf { it.lastTimeUsed } }
+            val protectedSet = autoProtectedPackages() + prefs.getStringSet("keep", emptySet())!!
+            val targets = userApps().filter {
+                val info = packageManager.getPackageInfo(it.packageName, 0)
+                info.firstInstallTime < cutoff && info.lastUpdateTime < cutoff &&
+                    (lastUsed[it.packageName] ?: 0L) < cutoff && it.packageName !in protectedSet
+            }.map { it to label(it) }
+
+            val owner = getSystemService(DevicePolicyManager::class.java).isDeviceOwnerApp(packageName)
+
+            runOnUiThread {
+                busy(false)
+                if (targets.isEmpty()) {
+                    out.text = "No unused apps found."
+                    return@runOnUiThread
+                }
+                AlertDialog.Builder(this)
+                    .setTitle("Remove ${targets.size} unused apps?")
+                    .setMessage(
+                        (if (owner) "They will be removed silently, along with their data.\n\n"
+                        else "Android will ask you to confirm each one.\n\n") + targets.joinToString("\n") { it.second }
+                    )
+                    .setPositiveButton("Remove") { _, _ -> uninstall(targets.map { it.first }) }
+                    .setNegativeButton("Cancel", null).show()
+            }
         }
-        val lastUsed = stats.groupBy { it.packageName }.mapValues { e -> e.value.maxOf { it.lastTimeUsed } }
-        val targets = userApps().filter {
-            val info = packageManager.getPackageInfo(it.packageName, 0)
-            info.firstInstallTime < cutoff && info.lastUpdateTime < cutoff &&
-                (lastUsed[it.packageName] ?: 0L) < cutoff && !isProtected(it)
-        }
-        val owner = getSystemService(DevicePolicyManager::class.java).isDeviceOwnerApp(packageName)
-        if (targets.isEmpty()) {
-            out.text = "No unused apps found."
-            return
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Remove ${targets.size} unused apps?")
-            .setMessage(
-                (if (owner) "They will be removed silently, along with their data.\n\n"
-                else "Android will ask you to confirm each one.\n\n") + targets.joinToString("\n") { label(it) }
-            )
-            .setPositiveButton("Remove") { _, _ -> uninstall(targets) }
-            .setNegativeButton("Cancel", null).show()
     }
 
     private fun uninstall(targets: List<ApplicationInfo>) {
