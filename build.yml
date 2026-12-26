@@ -15,7 +15,7 @@ jobs:
       - name: Arrange files
         run: |
           mkdir -p app/src/main/java/com/example/cleaner app/src/main/res/xml
-          cp MainActivity.kt app/src/main/java/com/example/cleaner/
+          cp MainActivity*.kt app/src/main/java/com/example/cleaner/MainActivity.kt
           cp AndroidManifest.xml app/src/main/
           cp admin.xml app/src/main/res/xml/
           cp build.gradle.kts app/build.gradle.kts
